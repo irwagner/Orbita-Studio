@@ -8,7 +8,7 @@
 ## O que muda
 
 ### 1. Todo projeto novo vira repo privado no GitHub
-- Ao criar um projeto em `StudioFiles.CreateProject`, o Orbita tenta publicar
+- Ao criar um projeto em `StudioFiles.CreateProjectAsync`, o Orbita tenta publicar
   o workspace no GitHub como repositório **privado — sempre, sem exceção
   e sem flag para público nesta versão**.
 - O nome do repo é o nome do projeto "slugificado": minúsculas, hífen,
@@ -17,9 +17,9 @@
   `.env`, `.env.*`, `node_modules/`, `bin/`, `obj/`, `*.sqlite*` e faz o
   commit inicial. **`.env` e segredos nunca entram no commit.**
 - O resultado fica guardado em `projeto.json`:
-  - `GithubRepo` — ex. `irwagner/atlas-v3-piloto`
-  - `GithubUrl` — ex. `https://github.com/irwagner/atlas-v3-piloto`
-  - `GithubPrivate` — sempre `true` quando publicado
+  - `GithubRepo` — ex. `<seu-usuario>/atlas-v3-piloto`
+  - `GithubUrl` — ex. `https://github.com/<seu-usuario>/atlas-v3-piloto`
+  - `GithubPrivate` — `true` somente quando confirmado como privado no GitHub
   - `GithubPendingSync` — `true` quando a publicação não completou
   - `GithubLastSyncUtc` — último push com sucesso
   - `GithubLastError` — motivo curto da última falha (nunca contém token)
@@ -27,22 +27,29 @@
   e o padrão é "sem GitHub".
 
 ### 2. Como ele publica (ordem de tentativa)
-1. **`gh` (GitHub CLI)** — `gh repo create <slug> --private --source <workspace> --remote origin --push --confirm`,
-   quando o `gh` está instalado e autenticado (`gh auth status`).
-   Se o repo já existir no GitHub, ele adota o remote existente em vez de falhar.
+1. **`gh` (GitHub CLI)** — `gh repo create <slug> --private --source <workspace> --remote origin`,
+   quando o `gh` está instalado e autenticado (`gh auth status`), seguido de confirmação
+   de privacidade (`gh repo view ... --json nameWithOwner,url,isPrivate`) e um único `git push`.
+   Se o repo já existir no GitHub, ele só adota o remote e faz push se confirmar `isPrivate == true`;
+   se for público, aborta sem push e sem gravar `GithubPrivate=true`.
 2. **API do GitHub** — `POST /user/repos` com token de `ORBITA_GITHUB_TOKEN`
-   (ou `gh auth token` quando não há env). Depois `git remote add origin` + push.
+   (ou `gh auth token` quando não há env). Confirma `private == true`, adiciona `origin`
+   e faz o push usando o token via `http.extraheader` temporário em variável de ambiente
+   (sem gravar em `.git/config` e sem vazar em log).
 3. **Sem gh e sem token** — não trava nada: o projeto é criado só local,
    marcado como `GithubPendingSync=true`, com o motivo em `GithubLastError`
    e no log `orbita/github-sync.log` (dentro da pasta de dados).
 
 Se o `remote origin` já existir no workspace (pasta vinculada, por exemplo),
-o Orbita **não altera o remote**: registra o que encontrou e deixa o push
-para o sync manual.
+o Orbita **não altera o remote** no auto-publish: registra o que encontrou (só marca
+`GithubPrivate=true` se confirmar no GitHub que o repo é privado; se for público, bloqueia)
+e deixa o push para o sync manual.
 
 ### 3. Retentar manualmente
-- Endpoint: `POST /api/projects/{id}/github-sync` — retenta a publicação
-  do projeto (mesmo fluxo do item 2, sem recriar o repo se já existir).
+- Endpoint: `POST /api/projects/{id}/github-sync` — retenta a publicação ou o push
+  do projeto (funciona mesmo com `ORBITA_GITHUB_SYNC=0`). Se o `origin` já existir
+  (por exemplo, após uma falha no push), valida antes no GitHub se o repo é privado
+  e tenta o push novamente; se for público ou não for possível confirmar privacidade, aborta.
 - O status do GitHub de cada projeto aparece em `GET /api/state`
   (dentro de cada projeto) e o último status da abertura em `state.github`.
 
@@ -58,17 +65,24 @@ Se o working tree estiver sujo, o Orbita **NÃO** faz merge, **NÃO** faz
 pull e **NÃO** dá stash automático. Sujo, aqui, é qualquer um destes:
 - arquivo modificado, novo ou deletado (`git status --porcelain`);
 - stash presente (`git stash list`);
-- merge, rebase ou cherry-pick em andamento;
+- merge, rebase, cherry-pick, revert (`REVERT_HEAD`) ou bisect (`BISECT_LOG`) em andamento;
 - lock de outra operação Git (`index.lock`);
 - worktree de missão ativa (`git worktree list` com worktree vinculada —
-  é o caso normal quando há missão em andamento).
+  é o caso normal quando há missão em andamento);
+- qualquer falha em `git status`, `git stash list`, `git worktree list` ou `git rev-parse`
+  (modo **fail-closed**: aborta sem merge).
 
 Nesse caso ele:
 1. Cria uma branch de backup `orbita/local-<yyyyMMdd-HHmm>` apontando
-   para o HEAD atual (a sua edição fica guardada numa branch com nome e hora);
+   para o commit `HEAD` atual (marca o ponto do histórico; **alterações não
+   commitadas não entram na branch e permanecem apenas no working tree**);
 2. Registra no log `orbita/github-sync.log`;
 3. Expõe o aviso em `GET /api/state` (`github.startup`, status
    `dirty-backup`), e segue a abertura normalmente.
+
+Antes de aplicar `git merge --ff-only @{u}`, a checagem de limpeza e do `HEAD`
+é reexecutada imediatamente antes do merge. Se `git rev-list` falhar, o status
+reportado é `unknown` (nunca `up-to-date`).
 
 Ou seja: você edita o arquivo pela sua IA no PC, abre o Orbita, e a sua
 edição continua lá — nada é sobrescrito, nada some.
@@ -106,7 +120,7 @@ a partir desta branch.
 
 ### 1. Criar projeto e ver o repo privado
 1. No Orbita, crie um projeto chamado, por exemplo, `Teste Auto Publish`.
-2. Abra `github.com/irwagner/teste-auto-publish` no navegador:
+2. Abra `https://github.com/<seu-usuario>/teste-auto-publish` no navegador:
    o repo deve existir e mostrar **Private**.
 3. Em `projeto.json` do projeto, confira `GithubRepo`,
    `GithubPrivate: true` e `GithubPendingSync: false`.

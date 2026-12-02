@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -77,7 +78,8 @@ api.MapGet("/state", (StudioFiles store, ICheckpointStore cp, IAgentEngine engin
     tools = new { agy = engine.Available, git = git.Available, ffmpeg = Tool("ffmpeg", "CENTRAL_FFMPEG"), ffprobe = Tool("ffprobe", "CENTRAL_FFPROBE"), desktop = WindowsDesktop.Available }
 });
 app.MapPost(desktopMcpPath, (HttpContext http, WindowsDesktop desktop) => desktop.McpAsync(http));
-api.MapPost("/projects", (StudioFiles store, CreateProject request) => store.CreateProject(request.Name, request.Workspace));
+api.MapPost("/projects", (StudioFiles store, CreateProject request, CancellationToken ct)
+    => store.CreateProjectAsync(request.Name, request.Workspace, ct));
 api.MapDelete("/projects/{id}", async (MissionRunner service, string id, CancellationToken ct) => new { deletedMissions = await service.DeleteProjectAsync(id, ct) });
 api.MapPost("/projects/{id}/github-sync", (StudioFiles store, string id, CancellationToken ct) => store.GithubSyncAsync(id, ct));
 api.MapGet("/projects/{id}/context/{name}", (StudioFiles store, string id, string name) => new { text = store.ReadProjectFile(id, name) });
@@ -193,14 +195,14 @@ try
     {
         try { results.Add(await publisher.CheckForUpdatesAsync(repo, startupTimeout.Token)); }
         catch (OperationCanceledException) { publisher.Log($"{repo}: verificação interrompida por tempo limite."); break; }
-        catch (Exception error) when (error is IOException or InvalidOperationException)
-        { publisher.Log($"{repo}: verificação falhou sem travar a abertura: {error.Message}"); }
+        catch (Exception error) when (error is IOException or InvalidOperationException or Win32Exception or UnauthorizedAccessException)
+        { publisher.Log($"{repo}: verificação falhou sem travar a abertura: {GithubPublisher.Sanitize(error.Message)}"); }
     }
     githubStatus.Set(results);
 }
-catch (Exception error) when (error is IOException or InvalidOperationException)
+catch (Exception error) when (error is IOException or InvalidOperationException or Win32Exception or UnauthorizedAccessException)
 {
-    Console.Error.WriteLine($"Verificação de atualização na abertura falhou sem travar: {error.Message}");
+    Console.Error.WriteLine($"Verificação de atualização na abertura falhou sem travar: {GithubPublisher.Sanitize(error.Message)}");
 }
 
 await app.StartAsync();

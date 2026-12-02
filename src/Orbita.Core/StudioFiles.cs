@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -28,7 +29,7 @@ public sealed partial class StudioFiles : ICheckpointStore
     public static string ResolveRoot() => Environment.GetEnvironmentVariable("CENTRAL_DATA") is { Length: > 0 } root
         ? root : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CentralProducao", "dados");
 
-    public StudioProject CreateProject(string name, string? path)
+    public async Task<StudioProject> CreateProjectAsync(string name, string? path, CancellationToken ct = default)
     {
         name = Required(name, 100, "Informe o nome do projeto.");
         var id = NewId();
@@ -45,18 +46,19 @@ public sealed partial class StudioFiles : ICheckpointStore
         try
         {
             var publisher = new GithubPublisher(GithubLogPath);
-            var outcome = publisher.PublishAsync(project, CancellationToken.None)
-                .GetAwaiter().GetResult();
+            var outcome = await publisher.PublishAsync(project, ct);
             if (outcome.Project != project)
             {
                 project = outcome.Project;
                 SaveJson(Path.Combine(ProjectPath(id), "projeto.json"), project);
             }
         }
-        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException)
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException
+            or Win32Exception or UnauthorizedAccessException)
         {
+            var safeError = GithubPublisher.Sanitize(error.Message);
             new GithubPublisher(GithubLogPath).Log(
-                $"CreateProject {id}: auto-publish falhou sem travar a criação: {error.Message}");
+                $"CreateProject {id}: auto-publish falhou sem travar a criação: {safeError}");
         }
         return project;
     }
