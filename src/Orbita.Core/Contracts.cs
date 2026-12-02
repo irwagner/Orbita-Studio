@@ -9,7 +9,9 @@ public static class OrbitaRelease
 
 public sealed class StudioException(string message) : Exception(message);
 
-public sealed record StudioProject(string Id, string Name, string Workspace, bool Managed);
+public sealed record StudioProject(string Id, string Name, string Workspace, bool Managed,
+    string? GithubRepo = null, string? GithubUrl = null, bool GithubPrivate = false,
+    bool GithubPendingSync = false, DateTimeOffset? GithubLastSyncUtc = null, string? GithubLastError = null);
 public sealed record Mission(string Id, string ProjectId, string Name, string Workspace, string Branch,
     string Baseline, DateTimeOffset Updated, string State = "pronta", string? SessionId = null,
     string? Model = null, string? Pending = null, string? Revision = null, string? Accepted = null,

@@ -32,6 +32,7 @@ builder.Logging.SetMinimumLevel(LogLevel.Warning);
 builder.Services.AddSingleton(files);
 builder.Services.AddSingleton<ICheckpointStore>(files);
 builder.Services.AddSingleton<IGitSnapshotService, GitSnapshotService>();
+builder.Services.AddSingleton<GithubStatusStore>();
 builder.Services.AddSingleton<IAgentEngine, AntigravityEngine>();
 builder.Services.AddSingleton<IQuotaPolicy, QuotaPolicy>();
 builder.Services.AddSingleton<AccountPool>();
@@ -63,14 +64,22 @@ app.MapGet("/", () => Results.Content(html, "text/html", Encoding.UTF8));
 app.MapGet("/build", () => Results.Text(version));
 
 var api = app.MapGroup("/api");
-api.MapGet("/state", (StudioFiles store, ICheckpointStore cp, IAgentEngine engine, IGitSnapshotService git) => new
+api.MapGet("/state", (StudioFiles store, ICheckpointStore cp, IAgentEngine engine, IGitSnapshotService git, GithubStatusStore github) => new
 {
     name = "Orbita Studio", version, projects = store.Projects(), missions = cp.List(),
+    github = new
+    {
+        autoUpdate = GithubPublisher.AutoUpdateEnabled,
+        syncEnabled = GithubPublisher.SyncEnabled,
+        startup = github.Last,
+        log = store.GithubLogPath
+    },
     tools = new { agy = engine.Available, git = git.Available, ffmpeg = Tool("ffmpeg", "CENTRAL_FFMPEG"), ffprobe = Tool("ffprobe", "CENTRAL_FFPROBE"), desktop = WindowsDesktop.Available }
 });
 app.MapPost(desktopMcpPath, (HttpContext http, WindowsDesktop desktop) => desktop.McpAsync(http));
 api.MapPost("/projects", (StudioFiles store, CreateProject request) => store.CreateProject(request.Name, request.Workspace));
 api.MapDelete("/projects/{id}", async (MissionRunner service, string id, CancellationToken ct) => new { deletedMissions = await service.DeleteProjectAsync(id, ct) });
+api.MapPost("/projects/{id}/github-sync", (StudioFiles store, string id, CancellationToken ct) => store.GithubSyncAsync(id, ct));
 api.MapGet("/projects/{id}/context/{name}", (StudioFiles store, string id, string name) => new { text = store.ReadProjectFile(id, name) });
 api.MapPut("/projects/{id}/context/{name}", (StudioFiles store, string id, string name, EditContext body) =>
 { store.WriteProjectFile(id, name, body.Text ?? ""); return Results.NoContent(); });
@@ -163,6 +172,37 @@ api.MapPut("/pool/reserve", async (AccountPool pool, SetReserve input, Cancellat
 
 var runner = app.Services.GetRequiredService<MissionRunner>();
 runner.Recover();
+
+// Verificação de atualização na abertura: SÓ fetch + fast-forward com
+// working tree limpo. Com sujeira, divergência ou worktree de missão ativa,
+// cria branch de backup e NÃO mexe em nada. Sem remote/rede, não trava.
+// Desliga com ORBITA_AUTO_UPDATE=0. Resultado em /api/state e no log.
+try
+{
+    var githubStatus = app.Services.GetRequiredService<GithubStatusStore>();
+    var publisher = new GithubPublisher(files.GithubLogPath);
+    using var startupTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+    var repos = new List<string>();
+    if (GithubPublisher.FindRepositoryRoot(AppContext.BaseDirectory) is { } orbitaRepo)
+        repos.Add(orbitaRepo);
+    foreach (var project in files.Projects())
+        if (Directory.Exists(project.Workspace) && !repos.Contains(project.Workspace, StringComparer.OrdinalIgnoreCase))
+            repos.Add(project.Workspace);
+    var results = new List<GithubStartupResult>();
+    foreach (var repo in repos)
+    {
+        try { results.Add(await publisher.CheckForUpdatesAsync(repo, startupTimeout.Token)); }
+        catch (OperationCanceledException) { publisher.Log($"{repo}: verificação interrompida por tempo limite."); break; }
+        catch (Exception error) when (error is IOException or InvalidOperationException)
+        { publisher.Log($"{repo}: verificação falhou sem travar a abertura: {error.Message}"); }
+    }
+    githubStatus.Set(results);
+}
+catch (Exception error) when (error is IOException or InvalidOperationException)
+{
+    Console.Error.WriteLine($"Verificação de atualização na abertura falhou sem travar: {error.Message}");
+}
+
 await app.StartAsync();
 Console.WriteLine($"Orbita Studio v{version} em {address}");
 if (!args.Contains("--sem-navegador") && Environment.GetEnvironmentVariable("ORBITA_NO_BROWSER") != "1")

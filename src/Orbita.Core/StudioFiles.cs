@@ -15,6 +15,7 @@ public sealed partial class StudioFiles : ICheckpointStore
     private readonly Dictionary<string, List<MissionEvent>> timelines = new();
     public string DataRoot { get; }
     public string Root { get; }
+    public string GithubLogPath => Path.Combine(Root, "github-sync.log");
 
     public StudioFiles(string root)
     {
@@ -38,7 +39,36 @@ public sealed partial class StudioFiles : ICheckpointStore
         var project = new StudioProject(id, name, workspace, managed);
         SaveJson(Path.Combine(ProjectPath(id), "projeto.json"), project);
         EnsureContext(id);
+        // Auto-publish: todo projeto novo sobe para o GitHub como repo privado.
+        // Nunca trava a criação: sem gh/token, o projeto fica local e marcado
+        // como pendente (GithubPendingSync), para retentar em /github-sync.
+        try
+        {
+            var publisher = new GithubPublisher(GithubLogPath);
+            var outcome = publisher.PublishAsync(project, CancellationToken.None)
+                .GetAwaiter().GetResult();
+            if (outcome.Project != project)
+            {
+                project = outcome.Project;
+                SaveJson(Path.Combine(ProjectPath(id), "projeto.json"), project);
+            }
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException)
+        {
+            new GithubPublisher(GithubLogPath).Log(
+                $"CreateProject {id}: auto-publish falhou sem travar a criação: {error.Message}");
+        }
         return project;
+    }
+
+    /// <summary>Retenta a publicação no GitHub de um projeto pendente.</summary>
+    public async Task<StudioProject> GithubSyncAsync(string id, CancellationToken ct)
+    {
+        var project = Project(id);
+        var publisher = new GithubPublisher(GithubLogPath);
+        var outcome = await publisher.RetryAsync(project, ct);
+        SaveJson(Path.Combine(ProjectPath(id), "projeto.json"), outcome.Project);
+        return outcome.Project;
     }
 
     public void EnsureContext(string id)

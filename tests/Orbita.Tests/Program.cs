@@ -5,6 +5,11 @@ using Orbita.Core;
 using Orbita.Engine;
 using Orbita.Pool;
 
+// Testes nunca criam repo real no GitHub: o auto-publish fica desligado
+// aqui. A publicação real é testada manualmente no Windows (docs/GITHUB_AUTO_PUBLISH.md).
+Environment.SetEnvironmentVariable("ORBITA_GITHUB_SYNC", "0");
+Environment.SetEnvironmentVariable("ORBITA_AUTO_UPDATE", "1");
+
 if (args.Contains("acp")) { await Fixture(); return; }
 
 var root = Directory.CreateTempSubdirectory("orbita-test-");
@@ -71,6 +76,65 @@ try
     Check(!quotas.IsReady(account, true, 10, now) && quotas.IsReady(account, false, 10, now), "cotas independentes por família");
     Check(quotas.IsReady(account, true, 10, now.AddHours(3)), "renovação encerra reserva");
 
+    // --- GitHub auto-publish: slug, compat e sync seguro na abertura ---
+    Check(GithubPublisher.Slugify("Atlas v3 — Piloto") == "atlas-v3-piloto", "slug sem acento/espaço");
+    Check(GithubPublisher.Slugify("Ação & Café!") == "acao-cafe", "slug limpa símbolo");
+    Check(GithubPublisher.Slugify("") == "projeto-orbita", "slug vazio tem padrão");
+    Check(!project.GithubPendingSync && project.GithubRepo == null, "criação com sync desligado não marca pendência");
+    // projeto.json antigo (só os 4 campos) continua lendo com padrão sem GitHub.
+    var projectDir = Directory.EnumerateDirectories(Path.Combine(root.FullName, "orbita", "projetos"))
+        .Single(d => File.Exists(Path.Combine(d, "projeto.json")));
+    File.WriteAllText(Path.Combine(projectDir, "projeto.json"),
+        JsonSerializer.Serialize(new { id = project.Id, name = project.Name, workspace = project.Workspace, managed = true }, StudioFiles.Json));
+    var legacy = new StudioFiles(root.FullName).Projects().Single(p => p.Id == project.Id);
+    Check(legacy.GithubRepo == null && !legacy.GithubPrivate && !legacy.GithubPendingSync, "projeto.json antigo compatível");
+
+    var ghRoot = Directory.CreateTempSubdirectory("orbita-github-test-");
+    try
+    {
+        var remote = Path.Combine(ghRoot.FullName, "remote.git");
+        Check(Git(ghRoot.FullName, "init", "--bare", "--initial-branch=main", remote).Code == 0, "remote bare de ensaio");
+        var local = Path.Combine(ghRoot.FullName, "local");
+        Directory.CreateDirectory(local);
+        Check(Git(local, "init", "--initial-branch=main").Code == 0, "repo local de ensaio");
+        File.WriteAllText(Path.Combine(local, "a.txt"), "v1\n");
+        Git(local, "add", "-A"); Check(Git(local, "commit", "-m", "v1").Code == 0, "commit inicial de ensaio");
+        Git(local, "remote", "add", "origin", remote);
+        Check(Git(local, "push", "-u", "origin", "main").Code == 0, "push inicial de ensaio");
+        // O remote avança por outro clone.
+        var other = Path.Combine(ghRoot.FullName, "other");
+        Check(Git(ghRoot.FullName, "clone", remote, other).Code == 0, "clone de ensaio");
+        File.WriteAllText(Path.Combine(other, "b.txt"), "remoto\n");
+        Git(other, "add", "-A"); Git(other, "commit", "-m", "v2"); Git(other, "push");
+        // Edição local não commitada: não pode haver merge nem pull.
+        File.WriteAllText(Path.Combine(local, "a.txt"), "v1-editada\n");
+        var publisher = new GithubPublisher(Path.Combine(ghRoot.FullName, "github-sync.log"));
+        var dirty = await publisher.CheckForUpdatesAsync(local, default);
+        Check(dirty.Status == "dirty-backup" && dirty.BackupBranch?.StartsWith("orbita/local-") == true, "sujo cria backup e não mescla");
+        Check(File.ReadAllText(Path.Combine(local, "a.txt")) == "v1-editada\n", "edição local intacta após abertura");
+        Check(!File.Exists(Path.Combine(local, "b.txt")), "sem fast-forward com sujeira");
+        Check(Git(local, "branch", "--list", "orbita/local-*").Output.Contains(dirty.BackupBranch!), "branch de backup existe");
+        // Commit da edição + remote à frente = divergiu: também não mescla.
+        Git(local, "add", "-A"); Git(local, "commit", "-m", "edicao");
+        var diverged = await publisher.CheckForUpdatesAsync(local, default);
+        Check(diverged.Status == "diverged" && diverged.BackupBranch?.StartsWith("orbita/local-") == true, "divergência não mescla");
+        Check(!File.Exists(Path.Combine(local, "b.txt")), "sem merge na divergência");
+        // Repo limpo e atrás do remote: só fast-forward.
+        var advancer = Path.Combine(ghRoot.FullName, "advancer");
+        Check(Git(ghRoot.FullName, "clone", remote, advancer).Code == 0, "clone avançador");
+        File.WriteAllText(Path.Combine(advancer, "c.txt"), "v3\n");
+        Git(advancer, "add", "-A"); Git(advancer, "commit", "-m", "v3"); Git(advancer, "push");
+        var ff = await publisher.CheckForUpdatesAsync(other, default);
+        Check(ff.Status == "fast-forwarded" && File.Exists(Path.Combine(other, "c.txt")), "limpo e atrás faz fast-forward");
+        Check(File.Exists(Path.Combine(ghRoot.FullName, "github-sync.log")), "log de sync escrito");
+    }
+    finally
+    {
+        foreach (var file in ghRoot.EnumerateFiles("*", SearchOption.AllDirectories))
+            if (file.IsReadOnly) file.IsReadOnly = false;
+        ghRoot.Delete(recursive: true);
+    }
+
     // Exclusão de chat e de projeto (preservando pasta vinculada externa)
     await git.RemoveWorktreeAsync(project, mission, default);
     store.DeleteMission(mission.Id);
@@ -90,7 +154,7 @@ try
     store.DeleteProject(linkedProject.Id);
     Check(store.Projects().All(item => item.Id != linkedProject.Id) && File.Exists(keepFile), "exclusão de projeto vinculado preserva pasta do usuário");
 
-    Console.WriteLine("Orbita: persistência, ACP, Git, exclusão e política de cotas verificados.");
+    Console.WriteLine("Orbita: persistência, ACP, Git, GitHub auto-publish, exclusão e política de cotas verificados.");
 }
 finally
 {
@@ -102,6 +166,24 @@ finally
 static void Check(bool test, string scenario)
 {
     if (!test) throw new Exception("Falhou: " + scenario);
+}
+
+static (int Code, string Output) Git(string workspace, params string[] args)
+{
+    var git = LocalTools.Locate("git") ?? throw new Exception("Git é necessário para o teste do GitHub.");
+    var start = new ProcessStartInfo(git)
+    {
+        WorkingDirectory = workspace, UseShellExecute = false, CreateNoWindow = true,
+        RedirectStandardOutput = true, RedirectStandardError = true
+    };
+    start.Environment["GIT_TERMINAL_PROMPT"] = "0";
+    foreach (var argument in new[] { "-c", "user.name=Teste Orbita", "-c", "user.email=teste@localhost" }.Concat(args))
+        start.ArgumentList.Add(argument);
+    using var process = Process.Start(start)!;
+    var output = process.StandardOutput.ReadToEnd();
+    var error = process.StandardError.ReadToEnd();
+    process.WaitForExit();
+    return (process.ExitCode, output + error);
 }
 
 static async Task Fixture()
