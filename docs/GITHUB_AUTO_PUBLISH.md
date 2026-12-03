@@ -1,6 +1,6 @@
 # GitHub Auto-Publish e Sync Seguro na Abertura
 
-> Primeira melhoria do fork Orbita Studio (branch `feature/github-auto-publish`).
+> Baseado no Orbita Studio `0.3.18` (branch `feature/github-auto-publish`).
 > Regra do dono: todo projeto criado no Orbita já sobe para o GitHub,
 > sempre privado, sem travar a criação quando não dá para publicar.
 > E ao abrir o Orbita, ele busca atualização sem embolar edição local.
@@ -14,8 +14,14 @@
 - O nome do repo é o nome do projeto "slugificado": minúsculas, hífen,
   sem acento e sem espaço. Ex.: `Atlas v3 — Piloto` vira `atlas-v3-piloto`.
 - Antes do primeiro push, o Orbita garante um `.gitignore` com
-  `.env`, `.env.*`, `node_modules/`, `bin/`, `obj/`, `*.sqlite*` e faz o
-  commit inicial. **`.env` e segredos nunca entram no commit.**
+  `.env`, `.env.*` (`!.env.example`), `.token`, `.tokens`, `*.token`, `.secrets`,
+  `*.pem`, `*.key`, `node_modules/`, `bin/`, `obj/`, `*.sqlite*` e faz o
+  commit inicial apenas do `.gitignore` (`--only`). **`.env`, tokens e chaves
+  nunca entram no commit — se houver arquivo sensível já staged ou rastreado
+  no repositório (`git ls-files`), a publicação é abortada.**
+- Se a pasta do projeto for subpasta de outro repositório Git (verificado de forma
+  **fail-closed**, inclusive caminhando diretórios pais se `git rev-parse` falhar),
+  a publicação é abortada sem inicializar `.git` e sem tocar no repositório pai.
 - O resultado fica guardado em `projeto.json`:
   - `GithubRepo` — ex. `<seu-usuario>/atlas-v3-piloto`
   - `GithubUrl` — ex. `https://github.com/<seu-usuario>/atlas-v3-piloto`
@@ -31,7 +37,8 @@
    quando o `gh` está instalado e autenticado (`gh auth status`), seguido de confirmação
    de privacidade (`gh repo view ... --json nameWithOwner,url,isPrivate`) e um único `git push`.
    Se o repo já existir no GitHub, ele só adota o remote e faz push se confirmar `isPrivate == true`;
-   se for público, aborta sem push e sem gravar `GithubPrivate=true`.
+   se for público (ou não for possível confirmar), aborta sem push, remove qualquer `origin`
+   recém-adicionado e não grava `GithubPrivate=true`.
 2. **API do GitHub** — `POST /user/repos` com token de `ORBITA_GITHUB_TOKEN`
    (ou `gh auth token` quando não há env). Confirma `private == true`, adiciona `origin`
    e faz o push usando o token via `http.extraheader` temporário em variável de ambiente
@@ -52,6 +59,11 @@ e deixa o push para o sync manual.
   e tenta o push novamente; se for público ou não for possível confirmar privacidade, aborta.
 - O status do GitHub de cada projeto aparece em `GET /api/state`
   (dentro de cada projeto) e o último status da abertura em `state.github`.
+- Compatibilidade com exclusão de projeto e chat (`0.3.18`):
+  - Se um projeto for excluído (`DELETE /api/projects/{id}`) durante um sync em andamento,
+    o resultado do sync não recria `projeto.json`.
+  - Excluir uma missão (`DELETE /api/missions/{id}`) remove apenas a branch da missão
+    (`orbita/<id>`) e preserva eventuais branches de backup `orbita/local-*`.
 
 ## Sync seguro na abertura (anti-embolo)
 
@@ -93,8 +105,8 @@ edição continua lá — nada é sobrescrito, nada some.
 - **À frente do remote** → não envia nada, só avisa (`ahead`).
 - **Divergiu (local e remote andaram)** → não mescla: cria branch de
   backup e avisa (`diverged`). Você resolve manualmente.
-- **Sem remote ou sem rede** → não trava a abertura: loga e segue
-  (`no-network` / `no-upstream`).
+- **Sem remote, sem rede ou timeout** → não trava a abertura: loga e segue
+  (`no-network` / `no-upstream` / `timeout`), sem interromper a verificação dos demais repositórios.
 
 ## Variáveis de ambiente
 

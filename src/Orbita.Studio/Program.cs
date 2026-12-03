@@ -185,16 +185,27 @@ try
     var publisher = new GithubPublisher(files.GithubLogPath);
     using var startupTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
     var repos = new List<string>();
+    var pathComparison = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     if (GithubPublisher.FindRepositoryRoot(AppContext.BaseDirectory) is { } orbitaRepo)
-        repos.Add(orbitaRepo);
+        repos.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(orbitaRepo)));
     foreach (var project in files.Projects())
-        if (Directory.Exists(project.Workspace) && !repos.Contains(project.Workspace, StringComparer.OrdinalIgnoreCase))
-            repos.Add(project.Workspace);
+    {
+        if (!Directory.Exists(project.Workspace)) continue;
+        var normalizedWorkspace = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project.Workspace));
+        if (!repos.Contains(normalizedWorkspace, pathComparison))
+            repos.Add(normalizedWorkspace);
+    }
     var results = new List<GithubStartupResult>();
     foreach (var repo in repos)
     {
         try { results.Add(await publisher.CheckForUpdatesAsync(repo, startupTimeout.Token)); }
-        catch (OperationCanceledException) { publisher.Log($"{repo}: verificação interrompida por tempo limite."); break; }
+        catch (OperationCanceledException)
+        {
+            var timeoutMsg = "Verificação interrompida por tempo limite global de abertura.";
+            publisher.Log($"{repo}: {timeoutMsg}");
+            results.Add(new GithubStartupResult(repo, "timeout", timeoutMsg));
+            break;
+        }
         catch (Exception error) when (error is IOException or InvalidOperationException or Win32Exception or UnauthorizedAccessException)
         { publisher.Log($"{repo}: verificação falhou sem travar a abertura: {GithubPublisher.Sanitize(error.Message)}"); }
     }

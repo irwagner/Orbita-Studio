@@ -58,7 +58,7 @@ public sealed class GithubStatusStore
 public sealed partial class GithubPublisher
 {
     public const string DefaultGitignore =
-        ".env\n.env.*\n!.env.example\nnode_modules/\nbin/\nobj/\n*.sqlite*\n*.db\n.vs/\ndist/\nbuild/\n";
+        ".env\n.env.*\n!.env.example\n.token\n.tokens\n*.token\n.secrets\n*.pem\n*.key\nnode_modules/\nbin/\nobj/\n*.sqlite*\n*.db\n.vs/\ndist/\nbuild/\n";
 
     private static readonly HttpClient DefaultHttp = new(new SocketsHttpHandler
     {
@@ -133,6 +133,10 @@ public sealed partial class GithubPublisher
     private static partial Regex SlugCollapse();
     [GeneratedRegex(@"(https?://)([^/\s@'""]+)@", RegexOptions.IgnoreCase)]
     private static partial Regex RemoteUrlCredentials();
+    [GeneratedRegex(@"((?:ssh|git)://)([^/\s@'""]+:[^/\s@'""]+)@", RegexOptions.IgnoreCase)]
+    private static partial Regex SshUrlPasswordCredentials();
+    [GeneratedRegex(@"(x-access-token:)([^\s@'""]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex XAccessTokenPattern();
     [GeneratedRegex(@"(Authorization:\s*(?:Basic|Bearer|Token)\s+)(\S+)", RegexOptions.IgnoreCase)]
     private static partial Regex AuthorizationHeaderSecret();
     [GeneratedRegex(@"\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})\b")]
@@ -502,13 +506,14 @@ public sealed partial class GithubPublisher
                 };
             }
         }
+        var refspec = branch.StartsWith("refs/", StringComparison.Ordinal) ? branch : $"refs/heads/{branch}";
         return await RunWithEnvAsync(git!, workspace, ct, TimeSpan.FromSeconds(60), extraEnv,
-            "push", "-u", "origin", branch);
+            "push", "-u", "origin", refspec);
     }
 
     private async Task EnsureOriginRemoteAsync(string workspace, string repoFullName, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(repoFullName))
+        if (!IsValidGithubRepo(repoFullName))
             throw new InvalidOperationException("Nome do repositório GitHub inválido.");
         var existing = await RunAsync(git!, workspace, ct, TimeSpan.FromSeconds(15), "remote", "get-url", "origin");
         if (existing.Code == 0) return;
@@ -590,115 +595,126 @@ public sealed partial class GithubPublisher
         if (!HasGitMarker(repoPath))
             return new GithubStartupResult(repoPath, "no-repo", "Não é um repositório Git; abertura segue normal.");
 
-        var top = await RunAsync(git, repoPath, ct, TimeSpan.FromSeconds(15),
-            "rev-parse", "--show-toplevel");
-        if (top.Code != 0 || string.IsNullOrWhiteSpace(top.Output))
-            return new GithubStartupResult(repoPath, "no-repo", "Git não conseguiu ler o repositório.");
-        var root = Path.TrimEndingDirectorySeparator(top.Output.Trim());
+        var currentRoot = repoPath;
+        try
+        {
+            var top = await RunAsync(git, repoPath, ct, TimeSpan.FromSeconds(15),
+                "rev-parse", "--show-toplevel");
+            if (top.Code != 0 || string.IsNullOrWhiteSpace(top.Output))
+                return new GithubStartupResult(repoPath, "no-repo", "Git não conseguiu ler o repositório.");
+            var root = Path.TrimEndingDirectorySeparator(top.Output.Trim());
+            currentRoot = root;
 
-        var initial = await CheckCleanlinessAsync(root, ct);
-        if (!initial.Ok)
-        {
-            var message = $"Não foi possível validar o estado do repositório ({initial.Error}); nenhum merge foi feito.";
-            Log($"{root}: {message}");
-            return new GithubStartupResult(root, "check-failed", message);
-        }
+            var initial = await CheckCleanlinessAsync(root, ct);
+            if (!initial.Ok)
+            {
+                var message = $"Não foi possível validar o estado do repositório ({initial.Error}); nenhum merge foi feito.";
+                Log($"{root}: {message}");
+                return new GithubStartupResult(root, "check-failed", message);
+            }
 
-        if (initial.DirtyReason != null)
-        {
-            var backup = await CreateBackupBranchAsync(root, ct);
-            var message = $"Alterações locais detectadas ({initial.DirtyReason}). Nenhum merge/pull foi feito. " +
-                $"Branch '{backup}' criada apontando para o HEAD atual (alterações não commitadas continuam apenas no working tree).";
-            Log($"{root}: {message}");
-            return new GithubStartupResult(root, "dirty-backup", message, backup);
-        }
+            if (initial.DirtyReason != null)
+            {
+                var backup = await CreateBackupBranchAsync(root, ct);
+                var message = $"Alterações locais detectadas ({initial.DirtyReason}). Nenhum merge/pull foi feito. " +
+                    $"Branch '{backup}' criada apontando para o HEAD atual (alterações não commitadas continuam apenas no working tree).";
+                Log($"{root}: {message}");
+                return new GithubStartupResult(root, "dirty-backup", message, backup);
+            }
 
-        var fetch = await RunAsync(git, root, ct, TimeSpan.FromSeconds(60), "fetch", "origin", "--prune");
-        if (fetch.Code != 0)
-        {
-            var message = "Sem acesso ao remote (rede ou remote ausente); abertura segue normal.";
-            Log($"{root}: fetch falhou: {Short(Sanitize(fetch.Error))}");
-            return new GithubStartupResult(root, "no-network", message);
-        }
+            var fetch = await RunAsync(git, root, ct, TimeSpan.FromSeconds(60), "fetch", "origin", "--prune");
+            if (fetch.Code != 0)
+            {
+                var message = "Sem acesso ao remote (rede ou remote ausente); abertura segue normal.";
+                Log($"{root}: fetch falhou: {Short(Sanitize(fetch.Error))}");
+                return new GithubStartupResult(root, "no-network", message);
+            }
 
-        var upstream = await RunAsync(git, root, ct, TimeSpan.FromSeconds(15),
-            "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}");
-        if (upstream.Code != 0)
-            return new GithubStartupResult(root, "no-upstream",
-                "Sem branch de acompanhamento no remote; abertura segue normal.");
+            var upstream = await RunAsync(git, root, ct, TimeSpan.FromSeconds(15),
+                "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}");
+            if (upstream.Code != 0)
+                return new GithubStartupResult(root, "no-upstream",
+                    "Sem branch de acompanhamento no remote; abertura segue normal.");
 
-        var counts = await RunAsync(git, root, ct, TimeSpan.FromSeconds(15),
-            "rev-list", "--left-right", "--count", "HEAD...@{u}");
-        if (counts.Code != 0)
-        {
-            var err = Short(Sanitize(counts.Error));
-            var message = $"Não foi possível comparar HEAD com o remote (rev-list falhou): {err}";
-            Log($"{root}: {message}");
-            return new GithubStartupResult(root, "unknown", message);
-        }
-        var parts = counts.Output.Trim().Split('\t', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length != 2
-            || !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var ahead)
-            || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var behind)
-            || ahead < 0 || behind < 0)
-        {
-            var message = "Não foi possível interpretar a contagem de commits entre HEAD e o remote.";
-            Log($"{root}: {message} Saída: {Short(Sanitize(counts.Output))}");
-            return new GithubStartupResult(root, "unknown", message);
-        }
+            var counts = await RunAsync(git, root, ct, TimeSpan.FromSeconds(15),
+                "rev-list", "--left-right", "--count", "HEAD...@{u}");
+            if (counts.Code != 0)
+            {
+                var err = Short(Sanitize(counts.Error));
+                var message = $"Não foi possível comparar HEAD com o remote (rev-list falhou): {err}";
+                Log($"{root}: {message}");
+                return new GithubStartupResult(root, "unknown", message);
+            }
+            var parts = counts.Output.Trim().Split('\t', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length != 2
+                || !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var ahead)
+                || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var behind)
+                || ahead < 0 || behind < 0)
+            {
+                var message = "Não foi possível interpretar a contagem de commits entre HEAD e o remote.";
+                Log($"{root}: {message} Saída: {Short(Sanitize(counts.Output))}");
+                return new GithubStartupResult(root, "unknown", message);
+            }
 
-        if (ahead == 0 && behind == 0)
-            return new GithubStartupResult(root, "up-to-date", "Já está atualizado com o remote.");
-        if (ahead > 0 && behind == 0)
-            return new GithubStartupResult(root, "ahead",
-                $"Há {ahead} commit(s) local(is) à frente do remote; nada foi enviado.", null, ahead, behind);
-        if (ahead > 0 && behind > 0)
-        {
-            var backup = await CreateBackupBranchAsync(root, ct);
-            var message = $"Histórico divergiu (local +{ahead}, remote +{behind}). Nenhum merge foi feito. " +
-                $"Branch '{backup}' criada apontando para o HEAD atual. Resolva manualmente.";
-            Log($"{root}: {message}");
-            return new GithubStartupResult(root, "diverged", message, backup, ahead, behind);
-        }
+            if (ahead == 0 && behind == 0)
+                return new GithubStartupResult(root, "up-to-date", "Já está atualizado com o remote.");
+            if (ahead > 0 && behind == 0)
+                return new GithubStartupResult(root, "ahead",
+                    $"Há {ahead} commit(s) local(is) à frente do remote; nada foi enviado.", null, ahead, behind);
+            if (ahead > 0 && behind > 0)
+            {
+                var backup = await CreateBackupBranchAsync(root, ct);
+                var message = $"Histórico divergiu (local +{ahead}, remote +{behind}). Nenhum merge foi feito. " +
+                    $"Branch '{backup}' criada apontando para o HEAD atual. Resolva manualmente.";
+                Log($"{root}: {message}");
+                return new GithubStartupResult(root, "diverged", message, backup, ahead, behind);
+            }
 
-        // Revalida sujeira e HEAD imediatamente antes do merge --ff-only (fail-closed).
-        var recheck = await CheckCleanlinessAsync(root, ct);
-        if (!recheck.Ok)
-        {
-            var message = $"Revalidação antes do merge falhou ({recheck.Error}); nenhum merge foi feito.";
-            Log($"{root}: {message}");
-            return new GithubStartupResult(root, "check-failed", message, null, ahead, behind);
-        }
-        if (recheck.DirtyReason != null)
-        {
-            var backup = await CreateBackupBranchAsync(root, ct);
-            var message = $"Alterações locais detectadas antes do merge ({recheck.DirtyReason}). Nenhum merge/pull foi feito. " +
-                $"Branch '{backup}' criada apontando para o HEAD atual (alterações não commitadas continuam apenas no working tree).";
-            Log($"{root}: {message}");
-            return new GithubStartupResult(root, "dirty-backup", message, backup, ahead, behind);
-        }
-        if (!string.Equals(recheck.HeadSha, initial.HeadSha, StringComparison.Ordinal))
-        {
-            var backup = await CreateBackupBranchAsync(root, ct);
-            var message = $"HEAD mudou durante a verificação; nenhum merge foi feito. Branch '{backup}' criada apontando para o HEAD atual.";
-            Log($"{root}: {message}");
-            return new GithubStartupResult(root, "dirty-backup", message, backup, ahead, behind);
-        }
+            // Revalida sujeira e HEAD imediatamente antes do merge --ff-only (fail-closed).
+            var recheck = await CheckCleanlinessAsync(root, ct);
+            if (!recheck.Ok)
+            {
+                var message = $"Revalidação antes do merge falhou ({recheck.Error}); nenhum merge foi feito.";
+                Log($"{root}: {message}");
+                return new GithubStartupResult(root, "check-failed", message, null, ahead, behind);
+            }
+            if (recheck.DirtyReason != null)
+            {
+                var backup = await CreateBackupBranchAsync(root, ct);
+                var message = $"Alterações locais detectadas antes do merge ({recheck.DirtyReason}). Nenhum merge/pull foi feito. " +
+                    $"Branch '{backup}' criada apontando para o HEAD atual (alterações não commitadas continuam apenas no working tree).";
+                Log($"{root}: {message}");
+                return new GithubStartupResult(root, "dirty-backup", message, backup, ahead, behind);
+            }
+            if (!string.Equals(recheck.HeadSha, initial.HeadSha, StringComparison.Ordinal))
+            {
+                var backup = await CreateBackupBranchAsync(root, ct);
+                var message = $"HEAD mudou durante a verificação; nenhum merge foi feito. Branch '{backup}' criada apontando para o HEAD atual.";
+                Log($"{root}: {message}");
+                return new GithubStartupResult(root, "dirty-backup", message, backup, ahead, behind);
+            }
 
-        var merge = await RunAsync(git, root, ct, TimeSpan.FromSeconds(60),
-            "merge", "--ff-only", "@{u}");
-        if (merge.Code != 0)
-        {
-            var backup = await CreateBackupBranchAsync(root, ct);
-            var message = "Fast-forward não foi possível; nenhum merge foi feito. " +
-                $"Branch '{backup}' criada apontando para o HEAD atual. Resolva manualmente.";
-            Log($"{root}: {message}");
-            return new GithubStartupResult(root, "ff-failed", message, backup, ahead, behind);
+            var merge = await RunAsync(git, root, ct, TimeSpan.FromSeconds(60),
+                "merge", "--ff-only", "@{u}");
+            if (merge.Code != 0)
+            {
+                var backup = await CreateBackupBranchAsync(root, ct);
+                var message = "Fast-forward não foi possível; nenhum merge foi feito. " +
+                    $"Branch '{backup}' criada apontando para o HEAD atual. Resolva manualmente.";
+                Log($"{root}: {message}");
+                return new GithubStartupResult(root, "ff-failed", message, backup, ahead, behind);
+            }
+            var headSha = initial.HeadSha!;
+            Log($"{root}: fast-forward aplicado ({behind} commit(s) do remote). HEAD anterior: {headSha[..Math.Min(7, headSha.Length)]}");
+            return new GithubStartupResult(root, "fast-forwarded",
+                $"Atualizado com {behind} commit(s) do remote (fast-forward).", null, ahead, behind);
         }
-        var headSha = initial.HeadSha!;
-        Log($"{root}: fast-forward aplicado ({behind} commit(s) do remote). HEAD anterior: {headSha[..Math.Min(7, headSha.Length)]}");
-        return new GithubStartupResult(root, "fast-forwarded",
-            $"Atualizado com {behind} commit(s) do remote (fast-forward).", null, ahead, behind);
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            var message = "Tempo limite excedido ao verificar atualizações; abertura segue normal.";
+            Log($"{currentRoot}: {message}");
+            return new GithubStartupResult(currentRoot, "timeout", message);
+        }
     }
 
     private sealed record CleanlinessCheck(bool Ok, string? HeadSha, string? DirtyReason, string? Error);
@@ -753,6 +769,7 @@ public sealed partial class GithubPublisher
             || Directory.Exists(Path.Combine(gitDir, "rebase-apply"))) return "rebase em andamento";
         if (File.Exists(Path.Combine(gitDir, "CHERRY_PICK_HEAD"))) return "cherry-pick em andamento";
         if (File.Exists(Path.Combine(gitDir, "REVERT_HEAD"))) return "revert em andamento";
+        if (Directory.Exists(Path.Combine(gitDir, "sequencer"))) return "sequencer Git em andamento";
         if (File.Exists(Path.Combine(gitDir, "BISECT_LOG"))) return "bisect em andamento";
         if (File.Exists(Path.Combine(gitDir, "index.lock"))) return "lock de outra operação Git";
         return null;
@@ -760,15 +777,24 @@ public sealed partial class GithubPublisher
 
     private async Task<string> CreateBackupBranchAsync(string root, CancellationToken ct)
     {
-        var stamp = DateTimeOffset.Now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture);
+        var now = DateTimeOffset.Now;
+        var stamp = now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture);
         var name = $"orbita/local-{stamp}";
-        for (var i = 2; i <= 9; i++)
+        var foundFree = false;
+        for (var i = 1; i <= 9; i++)
         {
+            var candidate = i == 1 ? $"orbita/local-{stamp}" : $"orbita/local-{stamp}-{i}";
             var check = await RunAsync(git!, root, ct, TimeSpan.FromSeconds(15),
-                "show-ref", "--verify", "--quiet", $"refs/heads/{name}");
-            if (check.Code != 0) break;
-            name = $"orbita/local-{stamp}-{i}";
+                "show-ref", "--verify", "--quiet", $"refs/heads/{candidate}");
+            if (check.Code != 0)
+            {
+                name = candidate;
+                foundFree = true;
+                break;
+            }
         }
+        if (!foundFree)
+            name = $"orbita/local-{now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)}-{Guid.NewGuid().ToString("N")[..6]}";
         var created = await RunAsync(git!, root, ct, TimeSpan.FromSeconds(15), "branch", name, "HEAD");
         return created.Code == 0 ? name : $"orbita/local-{stamp} (não criada: {Short(Sanitize(created.Error))})";
     }
@@ -856,10 +882,33 @@ public sealed partial class GithubPublisher
             return new WorkspaceRootCheck(true, true, "ok", null);
         }
 
+        // Fail-closed: erro ao iniciar git, pasta com .git ilegível, ou qualquer diretório pai contendo .git
+        // (ex.: repo pai com dubious ownership) aborta sem inicializar nem publicar.
+        if (top.Code == -1)
+        {
+            return new WorkspaceRootCheck(false, false, "pending",
+                $"Não foi possível executar Git na pasta: {Short(Sanitize(top.Error))}");
+        }
+
         if (HasGitMarker(folder))
         {
             return new WorkspaceRootCheck(false, false, "pending",
                 $"Não foi possível ler o repositório Git da pasta: {Short(Sanitize(top.Error))}");
+        }
+
+        for (var parent = Directory.GetParent(folder); parent != null; parent = parent.Parent)
+        {
+            if (HasGitMarker(parent.FullName))
+            {
+                return new WorkspaceRootCheck(false, false, "subfolder-blocked",
+                    "A pasta do projeto é subpasta de outro repositório Git; publicação abortada.");
+            }
+        }
+
+        if (top.Error.Contains("dubious ownership", StringComparison.OrdinalIgnoreCase))
+        {
+            return new WorkspaceRootCheck(false, false, "pending",
+                $"Repositório Git bloqueado por dubious ownership: {Short(Sanitize(top.Error))}");
         }
 
         return new WorkspaceRootCheck(true, false, "ok", null);
@@ -879,13 +928,22 @@ public sealed partial class GithubPublisher
                 throw new InvalidOperationException($"Falha ao inicializar Git: {Short(Sanitize(init.Error))}");
         }
 
-        // Inspeciona arquivos já staged antes de tocar no index: aborta se houver .env staged.
+        // Inspeciona arquivos já staged e rastreados antes de tocar no index: aborta se houver .env ou token/chave.
         var preStatus = await RunAsync(git!, workspace, ct, TimeSpan.FromSeconds(15),
             "status", "--porcelain=v1", "-z", "--untracked-files=no");
         if (preStatus.Code != 0)
             throw new InvalidOperationException($"Não foi possível verificar o status do Git: {Short(Sanitize(preStatus.Error))}");
         if (FindStagedEnvSecret(preStatus.Output) is { } envFile)
             throw new InvalidOperationException($"Arquivo sensível '{envFile}' está na área de stage; publicação abortada para não vazar segredos.");
+
+        if (rootCheck.IsExistingRepo)
+        {
+            var tracked = await RunAsync(git!, workspace, ct, TimeSpan.FromSeconds(15), "ls-files", "-z");
+            if (tracked.Code != 0)
+                throw new InvalidOperationException($"Não foi possível listar arquivos rastreados do Git: {Short(Sanitize(tracked.Error))}");
+            if (FindTrackedEnvSecret(tracked.Output) is { } trackedSecret)
+                throw new InvalidOperationException($"Arquivo sensível '{trackedSecret}' já está rastreado no Git; publicação abortada para não vazar segredos.");
+        }
 
         var add = await RunAsync(git!, workspace, ct, TimeSpan.FromSeconds(30), "add", "--", ".gitignore");
         if (add.Code != 0)
@@ -930,13 +988,29 @@ public sealed partial class GithubPublisher
         return null;
     }
 
+    internal static string? FindTrackedEnvSecret(string lsFilesZOutput)
+    {
+        if (string.IsNullOrEmpty(lsFilesZOutput)) return null;
+        foreach (var path in lsFilesZOutput.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (IsEnvSecretPath(path)) return path;
+        }
+        return null;
+    }
+
     internal static bool IsEnvSecretPath(string path)
     {
         var normalized = path.Replace('\\', '/');
         var name = normalized[(normalized.LastIndexOf('/') + 1)..];
         if (string.Equals(name, ".env", StringComparison.OrdinalIgnoreCase)) return true;
-        return name.StartsWith(".env.", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(name, ".env.example", StringComparison.OrdinalIgnoreCase);
+        if (name.StartsWith(".env.", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(name, ".env.example", StringComparison.OrdinalIgnoreCase)) return true;
+        if (string.Equals(name, ".token", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, ".tokens", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, ".secrets", StringComparison.OrdinalIgnoreCase)) return true;
+        return name.EndsWith(".token", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith(".pem", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith(".key", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<string> CurrentBranchAsync(string workspace, CancellationToken ct)
@@ -999,12 +1073,20 @@ public sealed partial class GithubPublisher
 
             var view = await ViewRepoWithGhAsync(targetRepo, workspace, ct);
             if (!view.Verified)
+            {
+                if (result.Code == 0)
+                    _ = await RunAsync(git!, workspace, ct, TimeSpan.FromSeconds(15), "remote", "remove", "origin");
                 return new RepoCreateResult(false, false, false, null, null,
                     view.Error ?? "Não foi possível confirmar os metadados do repositório via gh.");
+            }
 
             if (!view.IsPrivate)
+            {
+                if (result.Code == 0)
+                    _ = await RunAsync(git!, workspace, ct, TimeSpan.FromSeconds(15), "remote", "remove", "origin");
                 return new RepoCreateResult(false, false, true, view.FullName, view.HtmlUrl,
                     "Repositório existente no GitHub é PÚBLICO; push abortado.");
+            }
 
             return new RepoCreateResult(true, true, false, view.FullName, view.HtmlUrl, null);
         }
@@ -1047,6 +1129,9 @@ public sealed partial class GithubPublisher
     private async Task<RepoPrivacyCheck> VerifyGithubRepoPrivateAsync(
         string repoFullName, string? token, CancellationToken ct)
     {
+        if (!IsValidGithubRepo(repoFullName))
+            return new RepoPrivacyCheck(false, false, null, null, "Nome do repositório GitHub inválido.");
+
         if (gh != null && await GhAuthenticatedAsync(ct))
         {
             var ghView = await ViewRepoWithGhAsync(repoFullName, Directory.GetCurrentDirectory(), ct);
@@ -1238,10 +1323,20 @@ public sealed partial class GithubPublisher
         if (path.EndsWith(".git", StringComparison.OrdinalIgnoreCase)) path = path[..^4];
         var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length != 2) return null;
-        if (!GithubSegmentPattern().IsMatch(parts[0]) || !GithubSegmentPattern().IsMatch(parts[1]))
+        if (!IsValidGithubSegment(parts[0]) || !IsValidGithubSegment(parts[1]))
             return null;
         return $"{parts[0]}/{parts[1]}";
     }
+
+    internal static bool IsValidGithubRepo(string? repoFullName)
+    {
+        if (string.IsNullOrWhiteSpace(repoFullName)) return false;
+        var parts = repoFullName.Trim().Split('/');
+        return parts.Length == 2 && IsValidGithubSegment(parts[0]) && IsValidGithubSegment(parts[1]);
+    }
+
+    private static bool IsValidGithubSegment(string segment)
+        => segment is not ("." or "..") && GithubSegmentPattern().IsMatch(segment);
 
     private static string Short(string text)
     {
@@ -1252,7 +1347,7 @@ public sealed partial class GithubPublisher
     internal static void RegisterSecret(string? secret)
     {
         var trimmed = secret?.Trim();
-        if (string.IsNullOrEmpty(trimmed)) return;
+        if (string.IsNullOrEmpty(trimmed) || trimmed.Length < 6) return;
         lock (SecretsGate) KnownSecrets.Add(trimmed);
     }
 
@@ -1261,27 +1356,44 @@ public sealed partial class GithubPublisher
         if (string.IsNullOrEmpty(text)) return "";
         var result = text;
 
-        // Nunca deixar token de env (com ou sem espaços), token de gh auth token ou credenciais de URL vazarem.
-        if (Environment.GetEnvironmentVariable("ORBITA_GITHUB_TOKEN") is { Length: > 0 } envToken)
+        // Nunca deixar tokens de env (ORBITA_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN), token de gh auth token
+        // ou credenciais de URL/headers vazarem em logs ou projeto.json.
+        var secrets = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var envName in new[] { "ORBITA_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" })
         {
-            var trimmedEnv = envToken.Trim();
-            if (trimmedEnv.Length > 0)
-                result = result.Replace(trimmedEnv, "[token]", StringComparison.Ordinal);
+            if (Environment.GetEnvironmentVariable(envName) is { Length: > 0 } envVal)
+            {
+                var trimmedEnv = envVal.Trim();
+                if (trimmedEnv.Length >= 6) secrets.Add(trimmedEnv);
+            }
         }
 
-        string[] secretsSnapshot;
-        lock (SecretsGate) secretsSnapshot = [.. KnownSecrets];
-        foreach (var secret in secretsSnapshot)
-            result = result.Replace(secret, "[token]", StringComparison.Ordinal);
+        lock (SecretsGate)
+        {
+            foreach (var secret in KnownSecrets)
+                if (secret.Length >= 6) secrets.Add(secret);
+        }
 
         foreach (var extra in extraSecrets)
         {
             var trimmed = extra?.Trim();
-            if (!string.IsNullOrEmpty(trimmed))
-                result = result.Replace(trimmed, "[token]", StringComparison.Ordinal);
+            if (!string.IsNullOrEmpty(trimmed) && trimmed.Length >= 6)
+                secrets.Add(trimmed);
+        }
+
+        // Substitui do mais longo para o mais curto (incluindo forma URL-encoded) para não deixar fragmentos.
+        var ordered = secrets.OrderByDescending(s => s.Length).ToArray();
+        foreach (var secret in ordered)
+        {
+            result = result.Replace(secret, "[token]", StringComparison.Ordinal);
+            var escaped = Uri.EscapeDataString(secret);
+            if (!string.Equals(escaped, secret, StringComparison.Ordinal))
+                result = result.Replace(escaped, "[token]", StringComparison.OrdinalIgnoreCase);
         }
 
         result = RemoteUrlCredentials().Replace(result, "$1[credenciais]@");
+        result = SshUrlPasswordCredentials().Replace(result, "$1[credenciais]@");
+        result = XAccessTokenPattern().Replace(result, "$1[token]");
         result = AuthorizationHeaderSecret().Replace(result, "$1[token]");
         result = GithubTokenPattern().Replace(result, "[token]");
         return result;
@@ -1337,10 +1449,12 @@ public sealed partial class GithubPublisher
 
         using (process)
         {
+            Task<string>? output = null;
+            Task<string>? error = null;
             try
             {
-                var output = process.StandardOutput.ReadToEndAsync(linked.Token);
-                var error = process.StandardError.ReadToEndAsync(linked.Token);
+                output = process.StandardOutput.ReadToEndAsync(linked.Token);
+                error = process.StandardError.ReadToEndAsync(linked.Token);
                 await process.WaitForExitAsync(linked.Token);
                 return (process.ExitCode, await output, await error);
             }
@@ -1349,7 +1463,11 @@ public sealed partial class GithubPublisher
                 try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
                 catch (InvalidOperationException) { }
                 catch (Win32Exception) { }
-                await process.WaitForExitAsync(CancellationToken.None);
+                using var killWait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try { await process.WaitForExitAsync(killWait.Token); }
+                catch (OperationCanceledException) { }
+                if (output != null) _ = output.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                if (error != null) _ = error.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                 throw;
             }
         }
@@ -1395,13 +1513,28 @@ public sealed partial class GithubPublisher
             });
 
             // Lê stdout e stderr em paralelo para evitar deadlock de buffer de pipe.
-            var outputTask = Task.Run(() => process.StandardOutput.ReadToEnd());
-            var errorTask = Task.Run(() => process.StandardError.ReadToEnd());
+            var outputTask = Task.Run(() =>
+            {
+                try { return process.StandardOutput.ReadToEnd(); }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException) { return ""; }
+            });
+            var errorTask = Task.Run(() =>
+            {
+                try { return process.StandardError.ReadToEnd(); }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException) { return ""; }
+            });
 
-            process.WaitForExit();
+            var maxWaitMs = (int)Math.Min(Math.Max(timeout.TotalMilliseconds, 100) + 5000, int.MaxValue);
+            var exited = process.WaitForExit(maxWaitMs);
+            if (!exited)
+            {
+                try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+                catch (Win32Exception) { }
+            }
             Task.WaitAll([outputTask, errorTask], TimeSpan.FromSeconds(2));
 
-            if (linked.IsCancellationRequested)
+            if (linked.IsCancellationRequested || !exited)
             {
                 ct.ThrowIfCancellationRequested();
                 return (-1, "", "Tempo limite excedido ao executar processo.");

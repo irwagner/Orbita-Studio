@@ -477,6 +477,98 @@ try
         })));
         var concLines = File.ReadAllLines(concLog);
         Check(concLines.Length == 320, "Log concorrente escreve todas as linhas sem perda ou IOException");
+
+        // --- Revisão pós-rebase 0.3.18: tokens no .gitignore, segredos já rastreados, fail-closed em subpasta, Sanitize, validação repo e cleanup de origin ---
+        Check(GithubPublisher.DefaultGitignore.Contains("*.token") && GithubPublisher.DefaultGitignore.Contains(".secrets")
+            && GithubPublisher.DefaultGitignore.Contains("*.key") && GithubPublisher.DefaultGitignore.Contains("*.pem"),
+            "DefaultGitignore cobre arquivos de token e chaves");
+        Check(GithubPublisher.IsEnvSecretPath("app/github.token") && GithubPublisher.IsEnvSecretPath(".secrets")
+            && GithubPublisher.IsEnvSecretPath("cert.pem") && GithubPublisher.IsEnvSecretPath("priv.key")
+            && !GithubPublisher.IsEnvSecretPath(".env.example"),
+            "IsEnvSecretPath detecta tokens/chaves e libera .env.example");
+        Check(!GithubPublisher.IsValidGithubRepo("../evil") && !GithubPublisher.IsValidGithubRepo("owner/..")
+            && GithubPublisher.ParseGithubRepo("https://github.com/owner/..") == null
+            && GithubPublisher.IsValidGithubRepo("owner/repo-ok"),
+            "validação de repo rejeita segmentos . e ..");
+
+        // Segredo já commitado/rastreado (ls-files) em repo existente bloqueia publicação:
+        var trackedSecretDir = Path.Combine(ghRoot.FullName, "tracked-secret");
+        Directory.CreateDirectory(trackedSecretDir);
+        Check(Git(trackedSecretDir, "init", "--initial-branch=main").Code == 0, "init tracked-secret");
+        File.WriteAllText(Path.Combine(trackedSecretDir, "api.token"), "segredo-rastreado\n");
+        Check(Git(trackedSecretDir, "add", "-f", "api.token").Code == 0, "add api.token");
+        Check(Git(trackedSecretDir, "commit", "-m", "commit com token").Code == 0, "commit api.token");
+        var trackedBlocked = false;
+        try { await publisher.InitAndCommitAsync(trackedSecretDir, default); }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("api.token", StringComparison.OrdinalIgnoreCase)) { trackedBlocked = true; }
+        Check(trackedBlocked, "InitAndCommitAsync aborta se arquivo de token já estiver rastreado no Git");
+
+        // Sanitize: GH_TOKEN, URL-encoded, x-access-token, ssh user:pass e proteção contra segredos muito curtos
+        var prevGhTok = Environment.GetEnvironmentVariable("GH_TOKEN");
+        try
+        {
+            Environment.SetEnvironmentVariable("GH_TOKEN", "tok+gh/env=secreto99");
+            GithubPublisher.RegisterSecret("a"); // curto demais: ignorado para não corromper texto
+            Check(GithubPublisher.Sanitize("alfa beta") == "alfa beta", "RegisterSecret ignora segredos < 6 chars");
+            Check(!GithubPublisher.Sanitize("erro com tok+gh/env=secreto99 e tok%2Bgh%2Fenv%3Dsecreto99").Contains("secreto99"),
+                "Sanitize mascara GH_TOKEN bruto e URL-encoded");
+            Check(GithubPublisher.Sanitize("x-access-token:meuSegredo123") == "x-access-token:[token]",
+                "Sanitize mascara x-access-token sem @");
+            Check(GithubPublisher.Sanitize("ssh://user:pass123@host/repo.git") == "ssh://[credenciais]@host/repo.git",
+                "Sanitize mascara senha em URL ssh://");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GH_TOKEN", prevGhTok);
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var mockBin2 = Path.Combine(ghRoot.FullName, "mock-bin-2");
+            Directory.CreateDirectory(mockBin2);
+            // Subpasta de repo pai quando git rev-parse falha (ex.: dubious ownership) deve continuar fail-closed:
+            var dubiousGit = Path.Combine(mockBin2, "git-dubious");
+            File.WriteAllText(dubiousGit, $"""
+                #!/bin/sh
+                for a in "$@"; do
+                  if [ "$a" = "--show-toplevel" ]; then
+                    echo "fatal: detected dubious ownership in repository" >&2
+                    exit 128
+                  fi
+                done
+                exec "{gitBin}" "$@"
+                """);
+            File.SetUnixFileMode(dubiousGit, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            var dubiousPub = new GithubPublisher(Path.Combine(ghRoot.FullName, "dubious.log"), dubiousGit, null);
+            var subDubious = await dubiousPub.RetryAsync(new StudioProject("dub1234", "Dub", subDir, false), default);
+            Check(subDubious.Action == "subfolder-blocked" && !Directory.Exists(Path.Combine(subDir, ".git")),
+                "CheckWorkspaceRepoRootAsync é fail-closed para subpasta mesmo quando rev-parse falha");
+
+            // gh repo create que retorna isPrivate=false no gh repo view deve remover o origin recém-adicionado:
+            var pubLeakGh = Path.Combine(mockBin2, "gh-public-leak");
+            File.WriteAllText(pubLeakGh, $$"""
+                #!/bin/sh
+                if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi
+                if [ "$1" = "api" ] && [ "$2" = "user" ]; then echo '{"login":"dono-gh"}'; exit 0; fi
+                if [ "$1" = "repo" ] && [ "$2" = "create" ]; then
+                  "{{gitBin}}" remote add origin "https://github.com/dono-gh/$3.git"
+                  exit 0
+                fi
+                if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+                  echo '{"nameWithOwner":"dono-gh/vazamento","url":"https://github.com/dono-gh/vazamento","isPrivate":false}'
+                  exit 0
+                fi
+                exit 1
+                """);
+            File.SetUnixFileMode(pubLeakGh, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            var leakWs = Path.Combine(ghRoot.FullName, "leak-ws");
+            var leakPub = new GithubPublisher(Path.Combine(ghRoot.FullName, "leak.log"), gitBin, pubLeakGh);
+            var leakOutcome = await leakPub.RetryAsync(new StudioProject("leak123", "Vazamento", leakWs, true), default);
+            Check(leakOutcome.Action == "public-repo-blocked" && !leakOutcome.Project.GithubPrivate,
+                "gh repo view com isPrivate=false bloqueia push");
+            Check(Git(leakWs, "remote", "get-url", "origin").Code != 0,
+                "origin recém-adicionado é removido se repo não for confirmado privado");
+        }
     }
     finally
     {
@@ -503,6 +595,12 @@ try
     store.DeleteMission(linkedMission.Id);
     store.DeleteProject(linkedProject.Id);
     Check(store.Projects().All(item => item.Id != linkedProject.Id) && File.Exists(keepFile), "exclusão de projeto vinculado preserva pasta do usuário");
+
+    // Corrida entre exclusão (0.3.18) e persistência de auto-publish/sync: não pode ressuscitar projeto excluído
+    Check(!store.SaveProjectIfExists(linkedProject.Id, linkedProject with { GithubPendingSync = true }),
+        "SaveProjectIfExists não recria projeto já excluído");
+    Check(store.Projects().All(item => item.Id != linkedProject.Id),
+        "projeto excluído não ressuscita após sync concorrente");
 
     Console.WriteLine("Orbita: persistência, ACP, Git, GitHub auto-publish, exclusão e política de cotas verificados.");
 }

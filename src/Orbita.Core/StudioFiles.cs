@@ -50,7 +50,7 @@ public sealed partial class StudioFiles : ICheckpointStore
             if (outcome.Project != project)
             {
                 project = outcome.Project;
-                SaveJson(Path.Combine(ProjectPath(id), "projeto.json"), project);
+                SaveProjectIfExists(id, project);
             }
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException
@@ -69,8 +69,27 @@ public sealed partial class StudioFiles : ICheckpointStore
         var project = Project(id);
         var publisher = new GithubPublisher(GithubLogPath);
         var outcome = await publisher.RetryAsync(project, ct);
-        SaveJson(Path.Combine(ProjectPath(id), "projeto.json"), outcome.Project);
+        if (!SaveProjectIfExists(id, outcome.Project))
+            throw new StudioException("Projeto não encontrado.");
         return outcome.Project;
+    }
+
+    internal bool SaveProjectIfExists(string id, StudioProject project)
+    {
+        var path = Path.Combine(ProjectPath(id), "projeto.json");
+        var text = JsonSerializer.Serialize(project, Json);
+        lock (disk)
+        {
+            if (!File.Exists(path)) return false;
+            var temporary = path + "." + NewId() + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, text, Utf8);
+                File.Move(temporary, path, true);
+                return true;
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
     }
 
     public void EnsureContext(string id)
