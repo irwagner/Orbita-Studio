@@ -57,13 +57,13 @@ function Test-OrbitaLocal {
     } catch { return $false }
 }
 
-$newServer = Join-Path $root 'entrega\Windows\OrbitaStudio-0.3.18-win-x64\studio\Orbita.Studio.exe'
-$oldServer = Join-Path $root 'entrega\Windows\OrbitaStudio-0.3.17-win-x64\studio\Orbita.Studio.exe'
+$newServer = Join-Path $root 'entrega\Windows\OrbitaStudio-0.3.19-win-x64\studio\Orbita.Studio.exe'
+$oldServer = Join-Path $root 'entrega\Windows\OrbitaStudio-0.3.18-win-x64\studio\Orbita.Studio.exe'
 
 function Update-IdleOrbita {
     if (!(Test-Path -LiteralPath $newServer) -or !(Test-OrbitaLocal)) { return }
     $address = "http://127.0.0.1:$Porta"
-    if ((Invoke-RestMethod -Uri "$address/build" -TimeoutSec 2) -eq '0.3.18') { return }
+    if ((Invoke-RestMethod -Uri "$address/build" -TimeoutSec 2) -eq '0.3.19') { return }
     $listener = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Porta -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if (!$listener) { return }
     $previous = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
@@ -93,7 +93,7 @@ if (!$PrepararSomente -and $Porta -eq 7784 -and !(Test-OrbitaLocal)) {
     if (!(Test-Path -LiteralPath $server)) { throw 'Abra o servidor do Orbita antes de iniciar o Hermes Desktop.' }
     $env:ORBITA_PORT = [string]$Porta
     Start-Process -FilePath $server -WorkingDirectory (Split-Path -Parent $server) -ArgumentList '--sem-navegador' -WindowStyle Hidden
-    for ($attempt = 0; $attempt -lt 15 -and !(Test-OrbitaLocal); $attempt++) { Start-Sleep -Milliseconds 300 }
+    for ($attempt = 0; $attempt -lt 60 -and !(Test-OrbitaLocal); $attempt++) { Start-Sleep -Milliseconds 300 }
 }
 
 New-Item -ItemType Directory -Path $homeDir -Force | Out-Null

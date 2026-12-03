@@ -4,7 +4,7 @@ namespace Orbita.Core;
 
 public static class OrbitaRelease
 {
-    public const string Version = "0.3.18";
+    public const string Version = "0.3.19";
 }
 
 public sealed class StudioException(string message) : Exception(message);

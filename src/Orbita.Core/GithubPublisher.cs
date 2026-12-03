@@ -479,33 +479,35 @@ public sealed partial class GithubPublisher
         return new GithubPublishOutcome(done, "published", $"Repo privado publicado: {repoUrl}");
     }
 
+    private async Task<Dictionary<string, string>?> BuildGithubAuthEnvAsync(
+        string workspace, string? token, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(token)) return null;
+        var remote = await RunAsync(git!, workspace, ct, TimeSpan.FromSeconds(15), "remote", "get-url", "origin");
+        var remoteUrl = remote.Code == 0 ? remote.Output.Trim() : "";
+        if (!Uri.TryCreate(remoteUrl, UriKind.Absolute, out var uri)
+            || !string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var trimmed = token.Trim();
+        var basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"x-access-token:{trimmed}"));
+        RegisterSecret(trimmed);
+        RegisterSecret(basic);
+        // Passa credencial via GIT_CONFIG_COUNT (em memória de processo, sem gravar em .git/config nem args).
+        return new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["GIT_CONFIG_COUNT"] = "2",
+            ["GIT_CONFIG_KEY_0"] = "credential.helper",
+            ["GIT_CONFIG_VALUE_0"] = "",
+            ["GIT_CONFIG_KEY_1"] = "http.https://github.com/.extraheader",
+            ["GIT_CONFIG_VALUE_1"] = $"AUTHORIZATION: basic {basic}"
+        };
+    }
+
     private async Task<(int Code, string Output, string Error)> PushWithAuthAsync(
         string workspace, string branch, string? token, CancellationToken ct)
     {
-        Dictionary<string, string>? extraEnv = null;
-        if (!string.IsNullOrWhiteSpace(token))
-        {
-            var remote = await RunAsync(git!, workspace, ct, TimeSpan.FromSeconds(15), "remote", "get-url", "origin");
-            var remoteUrl = remote.Code == 0 ? remote.Output.Trim() : "";
-            if (Uri.TryCreate(remoteUrl, UriKind.Absolute, out var uri)
-                && string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)
-                && string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
-            {
-                var trimmed = token.Trim();
-                var basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"x-access-token:{trimmed}"));
-                RegisterSecret(trimmed);
-                RegisterSecret(basic);
-                // Passa credencial via GIT_CONFIG_COUNT (em memória de processo, sem gravar em .git/config nem args).
-                extraEnv = new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["GIT_CONFIG_COUNT"] = "2",
-                    ["GIT_CONFIG_KEY_0"] = "credential.helper",
-                    ["GIT_CONFIG_VALUE_0"] = "",
-                    ["GIT_CONFIG_KEY_1"] = "http.https://github.com/.extraheader",
-                    ["GIT_CONFIG_VALUE_1"] = $"AUTHORIZATION: basic {basic}"
-                };
-            }
-        }
+        var extraEnv = await BuildGithubAuthEnvAsync(workspace, token, ct);
         var refspec = branch.StartsWith("refs/", StringComparison.Ordinal) ? branch : $"refs/heads/{branch}";
         return await RunWithEnvAsync(git!, workspace, ct, TimeSpan.FromSeconds(60), extraEnv,
             "push", "-u", "origin", refspec);
@@ -602,7 +604,7 @@ public sealed partial class GithubPublisher
                 "rev-parse", "--show-toplevel");
             if (top.Code != 0 || string.IsNullOrWhiteSpace(top.Output))
                 return new GithubStartupResult(repoPath, "no-repo", "Git não conseguiu ler o repositório.");
-            var root = Path.TrimEndingDirectorySeparator(top.Output.Trim());
+            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(top.Output.Trim()));
             currentRoot = root;
 
             var initial = await CheckCleanlinessAsync(root, ct);
@@ -622,11 +624,13 @@ public sealed partial class GithubPublisher
                 return new GithubStartupResult(root, "dirty-backup", message, backup);
             }
 
-            var fetch = await RunAsync(git, root, ct, TimeSpan.FromSeconds(60), "fetch", "origin", "--prune");
+            var fetchToken = await ResolveTokenAsync(ct);
+            var fetchEnv = await BuildGithubAuthEnvAsync(root, fetchToken, ct);
+            var fetch = await RunWithEnvAsync(git, root, ct, TimeSpan.FromSeconds(60), fetchEnv, "fetch", "origin", "--prune");
             if (fetch.Code != 0)
             {
                 var message = "Sem acesso ao remote (rede ou remote ausente); abertura segue normal.";
-                Log($"{root}: fetch falhou: {Short(Sanitize(fetch.Error))}");
+                Log($"{root}: fetch falhou: {Short(Sanitize(fetch.Error, fetchToken))}");
                 return new GithubStartupResult(root, "no-network", message);
             }
 
@@ -1418,6 +1422,7 @@ public sealed partial class GithubPublisher
         foreach (var key in new[] { "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR" })
             start.Environment.Remove(key);
         start.Environment["GIT_TERMINAL_PROMPT"] = "0";
+        start.Environment["GCM_INTERACTIVE"] = "never";
         start.Environment["GH_PROMPT_DISABLED"] = "1";
         if (extraEnv != null)
         {
@@ -1486,6 +1491,7 @@ public sealed partial class GithubPublisher
         foreach (var key in new[] { "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR" })
             start.Environment.Remove(key);
         start.Environment["GIT_TERMINAL_PROMPT"] = "0";
+        start.Environment["GCM_INTERACTIVE"] = "never";
         start.Environment["GH_PROMPT_DISABLED"] = "1";
         foreach (var argument in args) start.ArgumentList.Add(argument);
 

@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
   <PropertyGroup>
-    <Version>0.3.18</Version>
+    <Version>0.3.19</Version>
     <Product>Orbita Studio</Product>
   </PropertyGroup>
   <ItemGroup>

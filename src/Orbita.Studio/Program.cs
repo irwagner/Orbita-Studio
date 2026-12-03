@@ -195,21 +195,26 @@ try
         if (!repos.Contains(normalizedWorkspace, pathComparison))
             repos.Add(normalizedWorkspace);
     }
-    var results = new List<GithubStartupResult>();
-    foreach (var repo in repos)
+    using var concurrency = new SemaphoreSlim(4);
+    var tasks = repos.Select(async repo =>
     {
-        try { results.Add(await publisher.CheckForUpdatesAsync(repo, startupTimeout.Token)); }
+        await concurrency.WaitAsync(startupTimeout.Token);
+        try { return await publisher.CheckForUpdatesAsync(repo, startupTimeout.Token); }
         catch (OperationCanceledException)
         {
             var timeoutMsg = "Verificação interrompida por tempo limite global de abertura.";
             publisher.Log($"{repo}: {timeoutMsg}");
-            results.Add(new GithubStartupResult(repo, "timeout", timeoutMsg));
-            break;
+            return new GithubStartupResult(repo, "timeout", timeoutMsg);
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or Win32Exception or UnauthorizedAccessException)
-        { publisher.Log($"{repo}: verificação falhou sem travar a abertura: {GithubPublisher.Sanitize(error.Message)}"); }
-    }
-    githubStatus.Set(results);
+        {
+            var msg = $"verificação falhou sem travar a abertura: {GithubPublisher.Sanitize(error.Message)}";
+            publisher.Log($"{repo}: {msg}");
+            return new GithubStartupResult(repo, "check-failed", msg);
+        }
+        finally { concurrency.Release(); }
+    }).ToArray();
+    githubStatus.Set(await Task.WhenAll(tasks));
 }
 catch (Exception error) when (error is IOException or InvalidOperationException or Win32Exception or UnauthorizedAccessException)
 {
