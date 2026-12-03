@@ -108,6 +108,43 @@ public sealed class MissionRunner(StudioFiles files, ICheckpointStore checkpoint
         }
     }
 
+    public async Task DeleteMissionAsync(string id, CancellationToken ct)
+    {
+        if (!work.Wait(0)) throw new StudioException("Aguarde a operação atual do Orbita antes de excluir.");
+        try
+        {
+            var mission = checkpoints.Get(id);
+            if (mission.State is "executando" or "conversando")
+                throw new StudioException("Interrompa o chat em andamento antes de excluí-lo.");
+            var project = files.Projects().FirstOrDefault(item => item.Id == mission.ProjectId);
+            try { await git.RemoveWorktreeAsync(project, mission, ct); }
+            catch (Exception error) { logger.LogWarning("Não foi possível remover o worktree da missão {Mission} ({ErrorType}).", id, error.GetType().Name); }
+            checkpoints.DeleteMission(mission.Id);
+        }
+        finally { work.Release(); }
+    }
+
+    public async Task<string[]> DeleteProjectAsync(string id, CancellationToken ct)
+    {
+        if (!work.Wait(0)) throw new StudioException("Aguarde a operação atual do Orbita antes de excluir.");
+        try
+        {
+            var project = files.Project(id);
+            var missions = checkpoints.List().Where(item => item.ProjectId == project.Id).ToArray();
+            if (missions.Any(item => item.State is "executando" or "conversando"))
+                throw new StudioException("Interrompa o chat em andamento antes de excluir o projeto.");
+            foreach (var mission in missions)
+            {
+                try { await git.RemoveWorktreeAsync(project, mission, ct); }
+                catch (Exception error) { logger.LogWarning("Não foi possível remover o worktree da missão {Mission} ({ErrorType}).", mission.Id, error.GetType().Name); }
+                checkpoints.DeleteMission(mission.Id);
+            }
+            files.DeleteProject(project.Id);
+            return missions.Select(item => item.Id).ToArray();
+        }
+        finally { work.Release(); }
+    }
+
     public async Task<Mission> ReviewAsync(string id, bool revert, string? expectedRevision, CancellationToken ct)
     {
         if (!work.Wait(0)) throw new StudioException("Aguarde o Antigravity terminar antes de alterar o diff.");

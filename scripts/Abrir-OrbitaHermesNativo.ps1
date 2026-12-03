@@ -1,4 +1,4 @@
-param([int]$Porta = 7784, [string]$Perfil, [switch]$PrepararSomente, [switch]$IniciarComWindows)
+param([int]$Porta = 7784, [string]$Perfil, [switch]$PrepararSomente, [switch]$IniciarComWindows, [switch]$CriarAtalho)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -10,19 +10,41 @@ if ([string]::IsNullOrWhiteSpace($Perfil)) { $Perfil = Join-Path $cache 'perfil-
 $homeDir = [IO.Path]::GetFullPath($Perfil)
 if (!(Test-Path -LiteralPath (Join-Path $desktop 'dist\electron-main.mjs'))) { throw 'Prepare o cliente Hermes nativo antes de abrir.' }
 if ($Porta -lt 1024 -or $Porta -gt 65535) { throw 'Porta do Orbita inválida.' }
+$iconPath = Join-Path $root 'src\Orbita.Hermes\desktop\orbita-icon.ico'
+$electron = Join-Path $desktop 'node_modules\electron\dist\Orbita Studio.exe'
+$mainProfile = $Porta -eq 7784 -and $homeDir -ieq (Join-Path $cache 'perfil-orbita')
+if (($IniciarComWindows -or $CriarAtalho) -and !$mainProfile) { throw 'Use o perfil principal para configurar os atalhos do Windows.' }
+if (!$PrepararSomente -and !(Test-Path -LiteralPath $electron)) { throw 'Prepare o executável do Orbita Studio antes de abrir.' }
+
+function Set-OrbitaShortcut([string]$folder, [string]$description, [bool]$create) {
+    if ([string]::IsNullOrWhiteSpace($folder)) {
+        if ($create) { throw 'O Windows não informou a pasta do atalho.' }
+        return
+    }
+    $path = Join-Path $folder 'Orbita Studio.lnk'
+    if (!$create -and !(Test-Path -LiteralPath $path)) { return }
+    $null = New-Item -ItemType Directory -Path $folder -Force
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($path)
+    $iconLocation = "$iconPath,0"
+    $arguments = '-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $PSCommandPath
+    if ($create) {
+        $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $shortcut.Arguments = $arguments
+        $shortcut.WorkingDirectory = $root
+        $shortcut.Description = $description
+    } elseif (!$shortcut.Arguments.Contains($PSCommandPath) -or ($shortcut.IconLocation -eq $iconLocation -and $shortcut.Arguments -eq $arguments)) { return }
+    $shortcut.Arguments = $arguments
+    $shortcut.IconLocation = $iconLocation
+    $shortcut.Save()
+}
+
+if ($mainProfile) {
+    Set-OrbitaShortcut ([Environment]::GetFolderPath('Startup')) 'Abrir o Orbita Studio ao entrar no Windows' $IniciarComWindows.IsPresent
+    Set-OrbitaShortcut ([Environment]::GetFolderPath('DesktopDirectory')) 'Abrir o Orbita Studio' $CriarAtalho.IsPresent
+}
 
 if ($IniciarComWindows) {
-    if ($Porta -ne 7784 -or $homeDir -ine (Join-Path $cache 'perfil-orbita')) { throw 'Use o perfil principal para configurar a inicialização do Windows.' }
-    $startup = [Environment]::GetFolderPath([Environment+SpecialFolder]::Startup)
-    if ([string]::IsNullOrWhiteSpace($startup)) { throw 'O Windows não informou a pasta de inicialização do usuário.' }
-    $null = New-Item -ItemType Directory -Path $startup -Force
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $startup 'Orbita Studio.lnk'))
-    $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $shortcut.Arguments = '-NoLogo -NoProfile -WindowStyle Hidden -File "{0}"' -f $PSCommandPath
-    $shortcut.WorkingDirectory = $root
-    $shortcut.Description = 'Abrir o Orbita Studio ao entrar no Windows'
-    $shortcut.Save()
     $trayPreferences = Join-Path $homeDir 'desktop'
     $null = New-Item -ItemType Directory -Path $trayPreferences -Force
     [IO.File]::WriteAllText((Join-Path $trayPreferences 'minimize-to-tray.json'), '{"enabled":true}')
@@ -35,17 +57,19 @@ function Test-OrbitaLocal {
     } catch { return $false }
 }
 
-$newServer = Join-Path $root 'entrega\Windows\OrbitaStudio-0.3.17-win-x64\studio\Orbita.Studio.exe'
-$oldServer = Join-Path $root 'entrega\Windows\OrbitaStudio-0.3.16-win-x64\studio\Orbita.Studio.exe'
+$newServer = Join-Path $root 'entrega\Windows\OrbitaStudio-0.3.18-win-x64\studio\Orbita.Studio.exe'
+$oldServer = Join-Path $root 'entrega\Windows\OrbitaStudio-0.3.17-win-x64\studio\Orbita.Studio.exe'
 
 function Update-IdleOrbita {
     if (!(Test-Path -LiteralPath $newServer) -or !(Test-OrbitaLocal)) { return }
     $address = "http://127.0.0.1:$Porta"
-    if ((Invoke-RestMethod -Uri "$address/build" -TimeoutSec 2) -ne '0.3.16') { return }
+    if ((Invoke-RestMethod -Uri "$address/build" -TimeoutSec 2) -eq '0.3.18') { return }
     $listener = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Porta -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if (!$listener) { return }
     $previous = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
-    if (!$previous -or $previous.Path -ine $oldServer) { return }
+    if (!$previous -or !$previous.Path -or $previous.Path -ieq $newServer) { return }
+    $releaseRoot = Join-Path $root 'entrega\Windows\'
+    if (!$previous.Path.StartsWith($releaseRoot, [StringComparison]::OrdinalIgnoreCase)) { return }
     $page = Invoke-WebRequest -UseBasicParsing -Uri $address -TimeoutSec 3
     $match = [regex]::Match($page.Content, 'name="orbita-token" content="([a-f0-9]{64})"')
     if (!$match.Success) { return }
@@ -104,6 +128,13 @@ $env:HERMES_DESKTOP_HERMES = Join-Path $runtime 'hermes.exe'
 $env:HERMES_DESKTOP_APP_NAME = 'Orbita Studio'
 $env:ORBITA_STUDIO_DESKTOP = '1'
 $env:ORBITA_MANAGE_MESSAGING = '1'
+if ($mainProfile) {
+    $env:ORBITA_WINDOWS_LAUNCHER = $PSCommandPath
+    $env:ORBITA_WINDOWS_PROGRAMS = [Environment]::GetFolderPath('Programs')
+} else {
+    $env:ORBITA_WINDOWS_LAUNCHER = $null
+    $env:ORBITA_WINDOWS_PROGRAMS = $null
+}
 $env:ORBITA_SIGNAL_SETUP = Join-Path $root 'Vincular-SignalOrbita.cmd'
 if (!$env:DISCORD_REQUIRE_MENTION) { $env:DISCORD_REQUIRE_MENTION = 'false' }
 if (!$env:DISCORD_AUTO_THREAD) { $env:DISCORD_AUTO_THREAD = 'false' }
@@ -122,6 +153,5 @@ try {
     if ($LASTEXITCODE) { throw 'O cliente não conseguiu carregar as missões do Orbita.' }
     if ($PrepararSomente) { return }
     try { & (Join-Path $PSScriptRoot 'Signal-Orbita.ps1') } catch { Write-Output $_.Exception.Message }
-    $electron = Join-Path $desktop 'node_modules\electron\dist\electron.exe'
     Start-Process -FilePath $electron -WorkingDirectory $desktop -ArgumentList ('"' + $desktop + '"')
 } finally { Pop-Location }

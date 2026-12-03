@@ -70,7 +70,27 @@ try
     var quotas = new QuotaPolicy();
     Check(!quotas.IsReady(account, true, 10, now) && quotas.IsReady(account, false, 10, now), "cotas independentes por família");
     Check(quotas.IsReady(account, true, 10, now.AddHours(3)), "renovação encerra reserva");
-    Console.WriteLine("Orbita: persistência, ACP, Git e política de cotas verificados.");
+
+    // Exclusão de chat e de projeto (preservando pasta vinculada externa)
+    await git.RemoveWorktreeAsync(project, mission, default);
+    store.DeleteMission(mission.Id);
+    Check(store.List().All(item => item.Id != mission.Id) && !Directory.Exists(store.MissionPath(mission.Id)), "exclusão remove missão e worktree");
+    store.DeleteProject(project.Id);
+    Check(store.Projects().All(item => item.Id != project.Id) && !Directory.Exists(project.Workspace), "exclusão de projeto gerenciado remove pasta interna");
+
+    var external = Directory.CreateDirectory(Path.Combine(root.FullName, "pasta-externa"));
+    var keepFile = Path.Combine(external.FullName, "manter.txt");
+    File.WriteAllText(keepFile, "preservar");
+    var linkedProject = store.CreateProject("Projeto vinculado", external.FullName);
+    var linkedMissionId = StudioFiles.NewId();
+    var linkedMission = await git.CreateWorktreeAsync(linkedProject, linkedMissionId, Path.Combine(store.MissionPath(linkedMissionId), "workspace"), "Chat vinculado", default);
+    store.Save(linkedMission, checkpoint: true);
+    await git.RemoveWorktreeAsync(linkedProject, linkedMission, default);
+    store.DeleteMission(linkedMission.Id);
+    store.DeleteProject(linkedProject.Id);
+    Check(store.Projects().All(item => item.Id != linkedProject.Id) && File.Exists(keepFile), "exclusão de projeto vinculado preserva pasta do usuário");
+
+    Console.WriteLine("Orbita: persistência, ACP, Git, exclusão e política de cotas verificados.");
 }
 finally
 {

@@ -44,6 +44,28 @@ public sealed class GitSnapshotService(StudioFiles files) : IGitSnapshotService
         return new Mission(id, project.Id, name, workspace, branch, baseline, DateTimeOffset.UtcNow, Revision: baseline);
     }
 
+    public async Task RemoveWorktreeAsync(StudioProject? project, Mission mission, CancellationToken ct)
+    {
+        if (!Available) return;
+        string? repository = null;
+        if (project != null)
+        {
+            var linked = files.LinkedProjectRepository(project.Id);
+            if (!project.Managed && Directory.Exists(linked)) repository = linked;
+            else if (Directory.Exists(project.Workspace))
+            {
+                var check = await Command(project.Workspace, ct, "rev-parse", "--show-toplevel");
+                if (check.Code == 0) repository = Path.TrimEndingDirectorySeparator(Path.GetFullPath(check.Output.Trim()));
+            }
+        }
+        if (repository == null) return;
+        if (!string.IsNullOrWhiteSpace(mission.Workspace) && Directory.Exists(mission.Workspace))
+            _ = await Command(repository, ct, "worktree", "remove", "--force", mission.Workspace);
+        _ = await Command(repository, ct, "worktree", "prune");
+        if (!string.IsNullOrWhiteSpace(mission.Branch) && mission.Branch.StartsWith("orbita/", StringComparison.Ordinal))
+            _ = await Command(repository, ct, "branch", "-D", mission.Branch);
+    }
+
     private async Task<string> LinkedFolderBaselineAsync(string folder, string repository, string id, CancellationToken ct)
     {
         var dataPath = Path.GetRelativePath(folder, files.DataRoot);

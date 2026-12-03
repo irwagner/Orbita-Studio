@@ -145,6 +145,38 @@ class MessagingTests(TestCase):
         self.assertEqual(route, f"/missions/{MISSION['id']}/turns")
         self.assertEqual((payload["text"], payload["fullAccess"], payload["execute"]), ("Rode os testes", True, True))
 
+    def test_desktop_retry_watches_the_existing_turn_and_reports_tool_activity(self):
+        request = "Rode os testes"
+        active = MISSION | {"state": "executando"}
+        user = {"sequence": 5, "kind": "usuario", "text": request}
+        tool = {"sequence": 6, "kind": "ferramenta", "text": "Executando testes"}
+        plan = {"sequence": 7, "kind": "plano", "text": "Plano atualizado"}
+        reply = {"sequence": 8, "kind": "mensagem", "text": "Testes concluídos."}
+        pages = iter(((user, tool), (tool, tool, plan), (reply,)))
+        reads = []
+
+        class RunningOrbita(LocalOrbita):
+            def events(self, mission_id, after=0):
+                reads.append(after)
+                return iter(next(pages))
+
+            def call(self, method, route, **data):
+                self.calls.append((method, route, data))
+                return {"state": "concluida"}
+
+        activity = []
+        streamed = []
+        agent = SimpleNamespace(_interrupt_requested=False, _touch_activity=activity.append)
+        with patch.object(bridge, "OrbitaClient", RunningOrbita), patch.object(bridge, "resolve_mission", return_value=active):
+            result, status = bridge.execute_turn(7784, "atlas", agent, request, [], streamed.append, None)
+        self.assertEqual((result, status, streamed), (reply["text"], "concluida", [reply["text"]]))
+        self.assertEqual(reads, [0, 5, 7])
+        self.assertFalse(any(method == "POST" for method, _, _ in LocalOrbita.calls))
+        self.assertEqual(activity, [
+            "Orbita retomou o acompanhamento da missão.", "Antigravity executando uma ferramenta do projeto.",
+            "Antigravity atualizou o plano da missão.", "Antigravity enviando a resposta.",
+        ])
+
     def test_signal_note_to_self_and_private_alert(self):
         phone = "+15551234567"
         self.assertEqual(messaging.allowed_users(Platform.SIGNAL), {phone})
@@ -431,6 +463,61 @@ class MessagingTests(TestCase):
             with patch.object(messaging.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)), self.assertRaises(asyncio.CancelledError):
                 asyncio.run(messaging._watch(gateway, 7784))
             transport.send.assert_awaited_once_with(dm.chat_id, "Resultado final · Chat 1\n\nConsulta pronta")
+
+    def test_retired_desktop_session_does_not_block_import_and_can_be_reopened(self):
+        import os
+        from hermes_state import SessionDB
+
+        mission = MISSION | {"workspace": str(self.home)}
+        LocalOrbita.projects = [{"id": "projeto", "name": "Projeto", "workspace": str(self.home)}]
+        LocalOrbita.missions = [mission]
+        (self.home / "orbita-local-port").write_text("7784", encoding="ascii")
+        with (patch.dict(os.environ, {"HERMES_HOME": str(self.home)}),
+              patch.object(bridge, "OrbitaClient", LocalOrbita)):
+            bridge.import_missions()
+            canonical = "orbita_" + mission["id"]
+            with SessionDB() as db:
+                self.assertIsNotNone(db.get_session(canonical))
+                self.assertTrue(db.delete_session(canonical))
+                self.assertIsNone(db.get_session(canonical))
+            bridge.import_missions()
+            with SessionDB() as db:
+                self.assertIsNone(db.get_session(canonical))
+            reopened = bridge.open_desktop_mission(mission["id"])
+            self.assertNotEqual(reopened, canonical)
+            self.assertTrue(reopened.startswith(canonical + "_"))
+            self.assertEqual((self.home / "orbita-missions" / f"{reopened}.txt").read_text(encoding="ascii"), mission["id"])
+            self.assertEqual(bridge.open_desktop_mission(mission["id"]), reopened)
+            bridge.import_missions()
+            with SessionDB() as db:
+                self.assertIsNotNone(db.get_session(reopened))
+
+    def test_delete_desktop_mission_and_project_cleans_sessions_bindings_and_projects_db(self):
+        import os
+        from hermes_cli import projects_db
+        from hermes_state import SessionDB
+
+        mission = MISSION | {"workspace": str(self.home)}
+        LocalOrbita.projects = [{"id": "projeto", "name": "Projeto", "workspace": str(self.home)}]
+        LocalOrbita.missions = [mission]
+        (self.home / "orbita-local-port").write_text("7784", encoding="ascii")
+        with (patch.dict(os.environ, {"HERMES_HOME": str(self.home)}),
+              patch.object(bridge, "OrbitaClient", LocalOrbita)):
+            bridge.import_missions()
+            canonical = "orbita_" + mission["id"]
+            removed = bridge.delete_desktop_mission(mission["id"])
+            self.assertIn(canonical, removed)
+            with SessionDB() as db:
+                self.assertIsNone(db.get_session(canonical))
+            reopened = bridge.open_desktop_mission(mission["id"])
+            self.assertTrue((self.home / "orbita-missions" / f"{reopened}.txt").is_file())
+            removed_project = bridge.delete_desktop_project("projeto", [mission["id"]])
+            self.assertIn(reopened, removed_project)
+            self.assertFalse((self.home / "orbita-missions" / f"{reopened}.txt").exists())
+            with SessionDB() as db:
+                self.assertIsNone(db.get_session(reopened))
+            with projects_db.connect_closing() as db:
+                self.assertIsNone(projects_db.get_project(db, "orbita-projeto"))
 
 
 if __name__ == "__main__":

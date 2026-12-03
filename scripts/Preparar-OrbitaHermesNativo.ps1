@@ -49,6 +49,7 @@ try {
 }
 '@
         Copy-Item -LiteralPath (Join-Path $integration 'native\orbita-api.cjs') -Destination (Join-Path $desktop 'electron\orbita-api.cjs')
+        Copy-Item -LiteralPath (Join-Path $integration 'native\orbita-windows-shell.cjs') -Destination (Join-Path $desktop 'electron\orbita-windows-shell.cjs')
         Copy-Item -LiteralPath (Join-Path $integration 'desktop\orbita-pool.ts') -Destination (Join-Path $desktop 'electron\orbita-pool.ts')
         Copy-Item -LiteralPath (Join-Path $integration 'desktop\orbita-production.ts') -Destination (Join-Path $desktop 'electron\orbita-production.ts')
         Copy-Item -LiteralPath (Join-Path $integration 'desktop\orbita-antigravity.tsx') -Destination (Join-Path $desktop 'src\app\chat\sidebar\orbita-antigravity.tsx')
@@ -168,12 +169,21 @@ const hasChanges = (update: MessagingPlatformUpdate) =>
         $icon = Join-Path $integration 'desktop\orbita-icon.png'
         Copy-Item -LiteralPath $icon -Destination (Join-Path $desktop 'src\app\chat\sidebar\orbita-icon.png')
         Copy-Item -LiteralPath $icon -Destination (Join-Path $desktop 'assets\orbita-icon.png')
+        Copy-Item -LiteralPath (Join-Path $integration 'desktop\orbita-icon.ico') -Destination (Join-Path $desktop 'assets\orbita-icon.ico')
         $main = Join-Path $desktop 'electron\main.ts'
         $tray = Join-Path $desktop 'electron\minimize-to-tray.ts'
         Set-DesktopSource $tray '  preferencesPath: string' @'
   preferencesPath: string
   defaultEnabled?: boolean
   labels?: { tooltip: string; show: string; quit: string }
+'@
+        Set-DesktopSource $tray '  labels?: { tooltip: string; show: string; quit: string }' @'
+  labels?: { tooltip: string; show: string; quit: string }
+  hideOnMinimize?: boolean
+'@
+        Set-DesktopSource $tray "    win.on('minimize', () => {" @'
+    win.on('minimize', () => {
+      if (options.hideOnMinimize === false) return
 '@
         Set-DesktopSource $tray "tray.setToolTip('Hermes')" "tray.setToolTip(options.labels?.tooltip ?? 'Hermes')"
         Set-DesktopSource $tray "label: 'Show Hermes'" "label: options.labels?.show ?? 'Show Hermes'"
@@ -197,10 +207,19 @@ const hasChanges = (update: MessagingPlatformUpdate) =>
     }
 '@
         $trayConfig = "  preferencesPath: path.join(app.getPath('userData'), 'minimize-to-tray.json'),"
-        Set-DesktopSource $main $trayConfig @"
+        $oldTrayConfig = @"
 $trayConfig
   ...(IS_WINDOWS && process.env.ORBITA_STUDIO_DESKTOP === '1' ? {
     defaultEnabled: true,
+    labels: { tooltip: 'Orbita Studio', show: 'Abrir Orbita Studio', quit: 'Sair do Orbita Studio' }
+  } : {}),
+"@
+        $trayAnchor = if ([IO.File]::ReadAllText($main).Contains($oldTrayConfig)) { $oldTrayConfig } else { $trayConfig }
+        Set-DesktopSource $main $trayAnchor @"
+$trayConfig
+  ...(IS_WINDOWS && process.env.ORBITA_STUDIO_DESKTOP === '1' ? {
+    defaultEnabled: true,
+    hideOnMinimize: false,
     labels: { tooltip: 'Orbita Studio', show: 'Abrir Orbita Studio', quit: 'Sair do Orbita Studio' }
   } : {}),
 "@
@@ -229,8 +248,24 @@ $trayConfig
 '@
         Set-DesktopSource $main "title: 'Hermes'," 'title: APP_NAME,'
         $titleBarTheme = 'let rendererTitleBarTheme = null'
-        Set-DesktopSource $main $titleBarTheme "if (process.env.ORBITA_STUDIO_DESKTOP === '1') APP_ICON_PATHS.unshift(path.join(APP_ROOT, 'assets', 'orbita-icon.png'))`n`n$titleBarTheme"
-        Set-DesktopSource $main "PRODUCT_IDENTITY.appId : 'com.nousresearch.hermes'" "PRODUCT_IDENTITY.appId : (process.env.ORBITA_STUDIO_DESKTOP === '1' ? 'local.orbita.studio' : 'com.nousresearch.hermes')"
+        $oldIcon = "if (process.env.ORBITA_STUDIO_DESKTOP === '1') APP_ICON_PATHS.unshift(path.join(APP_ROOT, 'assets', 'orbita-icon.png'))`n`n$titleBarTheme"
+        $iconAnchor = if ([IO.File]::ReadAllText($main).Contains($oldIcon)) { $oldIcon } else { $titleBarTheme }
+        Set-DesktopSource $main $iconAnchor @"
+if (process.env.ORBITA_STUDIO_DESKTOP === '1') {
+  APP_ICON_PATHS.unshift(path.join(APP_ROOT, 'assets', IS_WINDOWS ? 'orbita-icon.ico' : 'orbita-icon.png'))
+}
+
+$titleBarTheme
+"@
+        $orbitaPoolImport = "import { registerOrbitaPool } from './orbita-pool'"
+        Set-DesktopSource $main $orbitaPoolImport "$orbitaPoolImport`nimport { attachOrbitaWindowsShell } from './orbita-windows-shell.cjs'"
+        Set-DesktopSource $main $titleBarTheme "$titleBarTheme`n`nattachOrbitaWindowsShell(path.join(APP_ROOT, 'assets', 'orbita-icon.ico'), message => rememberLog(message))"
+        $baseAppId = "app.setAppUserModelId(IDENTITY_APP_NAME ? PRODUCT_IDENTITY.appId : 'com.nousresearch.hermes')"
+        $oldAppId = "app.setAppUserModelId(IDENTITY_APP_NAME ? PRODUCT_IDENTITY.appId : (process.env.ORBITA_STUDIO_DESKTOP === '1' ? 'local.orbita.studio' : 'com.nousresearch.hermes'))"
+        $repeatedAppId = "app.setAppUserModelId(process.env.ORBITA_STUDIO_DESKTOP === '1' ? 'local.orbita.studio' : IDENTITY_APP_NAME ? PRODUCT_IDENTITY.appId : (process.env.ORBITA_STUDIO_DESKTOP === '1' ? 'local.orbita.studio' : 'com.nousresearch.hermes'))"
+        $appIdSource = [IO.File]::ReadAllText($main)
+        $appIdAnchor = if ($appIdSource.Contains($repeatedAppId)) { $repeatedAppId } elseif ($appIdSource.Contains($oldAppId)) { $oldAppId } else { $baseAppId }
+        Set-DesktopSource $main $appIdAnchor "app.setAppUserModelId(process.env.ORBITA_STUDIO_DESKTOP === '1' ? 'local.orbita.studio' : IDENTITY_APP_NAME ? PRODUCT_IDENTITY.appId : 'com.nousresearch.hermes')"
         Set-DesktopSource (Join-Path $desktop 'index.html') '<title>Hermes</title>' '<title>Orbita Studio</title>'
         $english = Join-Path $desktop 'src\i18n\en.ts'
         Set-DesktopSource $english "'Give Hermes a task'" "'Diga o que quer fazer no Orbita Studio'"
@@ -315,6 +350,8 @@ const openNewSessionTab = useCallback(() => {
             & node (Join-Path $electron 'install.js')
             if ($LASTEXITCODE) { throw 'O runtime Electron não foi baixado.' }
         }
+        & node (Join-Path $integration 'native\orbita-windows-icon.mjs') $desktop
+        if ($LASTEXITCODE) { throw 'Falha ao preparar o executável com o ícone do Orbita Studio.' }
         & node 'apps/desktop/scripts/build.mjs'
         if ($LASTEXITCODE) { throw 'O build nativo do Hermes Desktop falhou.' }
     }

@@ -3,14 +3,26 @@ import { useNavigate } from 'react-router'
 import { openSessionFromPicker, openSessionIntentFromModifiers, type OpenSessionIntent } from '@/app/open-session'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger
+} from '@/components/ui/context-menu'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar'
 import { openPreview } from '@/store/preview'
 import { $activeGatewayProfile } from '@/store/profile'
+import { refreshProjectTree } from '@/store/projects'
+import { $selectedStoredSessionId, $sessions } from '@/store/session'
+import { $sessionTiles, sessionTileDelegate } from '@/store/session-states'
 
 type Project = { id: string; name: string; workspace: string; managed: boolean }
 type Chat = { id: string; name: string; projectId: string }
 type Overview = { projects: Project[]; missions: Chat[] }
+type DeleteTarget = { kind: 'project'; item: Project } | { kind: 'chat'; item: Chat }
 const emptyOverview: Overview = { projects: [], missions: [] }
 const destinations = [ ['video', 'Vídeo e minisséries', 'device-camera-video'], ['pesquisa', 'Pesquisa', 'search'], ['audio', 'Áudio', 'unmute'] ] as const
 
@@ -62,6 +74,7 @@ function ProjectsPanel({ invoke, visible }: { invoke: NonNullable<Window['orbita
   const [title, setTitle] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [pendingDelete, setPendingDelete] = useState<DeleteTarget>()
   const revision = useRef(0)
   const project = overview.projects.find(item => item.id === projectId)
 
@@ -116,6 +129,47 @@ function ProjectsPanel({ invoke, visible }: { invoke: NonNullable<Window['orbita
     openSessionFromPicker(sessionId, navigate, intent)
   }
 
+  async function evictHermesSessions(sessionIds: string[]) {
+    const delegate = sessionTileDelegate()
+    if (!delegate || !sessionIds.length) return
+    const selected = $selectedStoredSessionId.get()
+    const known = new Set([
+      ...$sessions.get().map(session => session.id),
+      ...$sessionTiles.get().map(tile => tile.storedSessionId),
+      ...(selected ? [selected] : [])
+    ])
+    for (const sid of sessionIds) {
+      if (known.has(sid)) await delegate.deleteSession(sid).catch(() => undefined)
+    }
+  }
+
+  async function confirmDelete() {
+    if (!pendingDelete) return
+    try {
+      if (pendingDelete.kind === 'chat') {
+        const target = pendingDelete.item
+        const { sessionIds = [] } = (await invoke('delete-mission', { missionId: target.id }) as { sessionIds?: string[] }) ?? {}
+        revision.current++
+        setOverview(current => ({ ...current, missions: current.missions.filter(item => item.id !== target.id) }))
+        await evictHermesSessions(sessionIds)
+      } else {
+        const target = pendingDelete.item
+        const { sessionIds = [] } = (await invoke('delete-project', { projectId: target.id }) as { sessionIds?: string[] }) ?? {}
+        revision.current++
+        setOverview(current => ({
+          projects: current.projects.filter(item => item.id !== target.id),
+          missions: current.missions.filter(item => item.projectId !== target.id)
+        }))
+        if (expanded === target.id) setExpanded('')
+        if (projectId === target.id) setProjectId('')
+        await evictHermesSessions(sessionIds)
+      }
+      void refreshProjectTree().catch(() => undefined)
+    } catch (reason) {
+      throw new Error(String(reason instanceof Error ? reason.message : reason).replace(/^Error invoking remote method '[^']+': Error: /, ''))
+    }
+  }
+
   async function submit() {
     if (form === 'project' && title.trim()) {
       const created = await invoke('create-project', { name: title.trim(), workspace: folder }) as Project
@@ -152,20 +206,46 @@ function ProjectsPanel({ invoke, visible }: { invoke: NonNullable<Window['orbita
           const open = expanded === item.id
           const chats = overview.missions.filter(chat => chat.projectId === item.id)
           return <li key={item.id}>
-            <div className="flex items-center gap-1">
-              <Button type="button" variant="ghost" size="sm" className="min-w-0 flex-1 justify-start" aria-expanded={open}
-                onClick={() => { setExpanded(open ? '' : item.id); setProjectId(item.id) }}>
-                <Codicon name={open ? 'folder-opened' : 'folder'} /><span className="truncate" title={item.workspace}>{item.name}</span>
-              </Button>
-              <Button type="button" variant="ghost" size="icon-xs" disabled={busy} aria-label={`Novo chat em ${item.name}`}
-                title={`Novo chat em ${item.name}`} onClick={() => newChat(item.id)}><Codicon name="add" /></Button>
-            </div>
+            <ContextMenu>
+              <ContextMenuTrigger asChild>
+                <div className="flex items-center gap-1">
+                  <Button type="button" variant="ghost" size="sm" className="min-w-0 flex-1 justify-start" aria-expanded={open}
+                    onClick={() => { setExpanded(open ? '' : item.id); setProjectId(item.id) }}>
+                    <Codicon name={open ? 'folder-opened' : 'folder'} /><span className="truncate" title={item.workspace}>{item.name}</span>
+                  </Button>
+                  <Button type="button" variant="ghost" size="icon-xs" disabled={busy} aria-label={`Novo chat em ${item.name}`}
+                    title={`Novo chat em ${item.name}`} onClick={() => newChat(item.id)}><Codicon name="add" /></Button>
+                </div>
+              </ContextMenuTrigger>
+              <ContextMenuContent>
+                <ContextMenuItem disabled={busy} onSelect={() => newChat(item.id)}>
+                  <Codicon name="add" />Novo chat
+                </ContextMenuItem>
+                <ContextMenuSeparator />
+                <ContextMenuItem disabled={busy} variant="destructive"
+                  onSelect={() => { setError(''); setPendingDelete({ kind: 'project', item }) }}>
+                  <Codicon name="trash" />Excluir projeto
+                </ContextMenuItem>
+              </ContextMenuContent>
+            </ContextMenu>
             {open && <ul aria-label={`Chats de ${item.name}`} className="space-y-0.5 pl-4">
-              {chats.map(chat => <li key={chat.id}><Button type="button" size="sm" variant="ghost" disabled={busy}
-                className="w-full justify-start" onClick={event => {
-                  const intent = openSessionIntentFromModifiers(event)
-                  void withFeedback(() => openChat(chat, intent))
-                }}><Codicon name="comment" /><span className="truncate">{chat.name}</span></Button></li>)}
+              {chats.map(chat => <li key={chat.id}>
+                <ContextMenu>
+                  <ContextMenuTrigger asChild>
+                    <Button type="button" size="sm" variant="ghost" disabled={busy}
+                      className="w-full justify-start" onClick={event => {
+                        const intent = openSessionIntentFromModifiers(event)
+                        void withFeedback(() => openChat(chat, intent))
+                      }}><Codicon name="comment" /><span className="truncate">{chat.name}</span></Button>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent>
+                    <ContextMenuItem disabled={busy} variant="destructive"
+                      onSelect={() => { setError(''); setPendingDelete({ kind: 'chat', item: chat }) }}>
+                      <Codicon name="trash" />Excluir chat
+                    </ContextMenuItem>
+                  </ContextMenuContent>
+                </ContextMenu>
+              </li>)}
               {!chats.length && <li className="px-2 text-xs text-muted-foreground">Nenhum chat</li>}
             </ul>}
           </li>
@@ -213,5 +293,23 @@ function ProjectsPanel({ invoke, visible }: { invoke: NonNullable<Window['orbita
         </form>
       </DialogContent>
     </Dialog>
+    <ConfirmDialog
+      open={Boolean(pendingDelete)}
+      onClose={() => setPendingDelete(undefined)}
+      onConfirm={confirmDelete}
+      destructive
+      dismissOnConfirm
+      title={pendingDelete?.kind === 'project' ? 'Excluir projeto' : 'Excluir chat'}
+      description={pendingDelete?.kind === 'project'
+        ? pendingDelete.item.managed
+          ? `Excluir o projeto "${pendingDelete.item.name}", seus chats e a pasta interna criada pelo Orbita? Esta ação não pode ser desfeita.`
+          : `Excluir o projeto "${pendingDelete.item.name}" e seus chats no Orbita Studio? A pasta vinculada no computador não será apagada.`
+        : pendingDelete
+          ? `Excluir o chat "${pendingDelete.item.name}" e o histórico dele no Orbita Studio? Esta ação não pode ser desfeita.`
+          : undefined}
+      confirmLabel="Excluir"
+      busyLabel="Excluindo…"
+      cancelLabel="Cancelar"
+    />
   </>
 }

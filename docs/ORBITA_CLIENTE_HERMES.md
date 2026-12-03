@@ -56,7 +56,7 @@ Para conversar em um canal do servidor, coloque o ID exato do canal ou tópico e
 
 ## Inicialização, bandeja e indicadores
 
-O comando `Abrir-OrbitaStudioNativo.cmd -IniciarComWindows` registra o Orbita para abrir ao entrar no Windows na conta atual. Fechar a janela mantém o Orbita e as conexões de mensagens na bandeja. Para encerrar de verdade, use **Sair do Orbita Studio** no menu do ícone da bandeja. Na barra superior, perto da engrenagem, os indicadores mostram CPU, RAM e espaço ocupado na unidade do Windows.
+O comando `Abrir-OrbitaStudioNativo.cmd -IniciarComWindows` registra o Orbita para abrir ao entrar no Windows na conta atual. Minimizar mantém a janela na barra de tarefas. Fechar a janela mantém o Orbita e as conexões de mensagens na bandeja. Para encerrar de verdade, use **Sair do Orbita Studio** no menu do ícone da bandeja. Na barra superior, perto da engrenagem, os indicadores mostram CPU, RAM e espaço ocupado na unidade do Windows.
 
 ## Vídeo, Pesquisa e Áudio
 

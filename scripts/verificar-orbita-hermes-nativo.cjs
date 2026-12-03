@@ -122,10 +122,11 @@ async function verify() {
     await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-File', path.join(__dirname, 'Abrir-OrbitaHermesNativo.ps1'),
       '-Porta', String(mock.port), '-Perfil', profile, '-PrepararSomente'], { timeout: 45_000, windowsHide: true });
 
-    app = await _electron.launch({ executablePath: path.join(desktop, 'node_modules', 'electron', 'dist', 'electron.exe'), args: [desktop], cwd: desktop,
+    app = await _electron.launch({ executablePath: path.join(desktop, 'node_modules', 'electron', 'dist', 'Orbita Studio.exe'), args: [desktop], cwd: desktop,
       env: { ...process.env, ORBITA_STUDIO_DESKTOP: '1', HERMES_HOME: profile, CENTRAL_DATA: path.join(root, 'producao'),
         ORBITA_CENTRAL_EXE: path.join(windows, 'OrbitaStudio-0.3.10-win-x64', 'producao', 'Central.exe'),
         ORBITA_SIGNAL_SETUP: path.join(workspace, 'Vincular-SignalOrbita.cmd'), ORBITA_MANAGE_MESSAGING: '1',
+        ORBITA_WINDOWS_LAUNCHER: path.join(workspace, 'scripts', 'Abrir-OrbitaHermesNativo.ps1'), ORBITA_WINDOWS_PROGRAMS: path.join(root, 'programs'),
         HERMES_DESKTOP_USER_DATA_DIR: path.join(profile, 'desktop'), HERMES_DESKTOP_HERMES_ROOT: upstream,
         HERMES_DESKTOP_HERMES: path.join(runtime, 'hermes.exe'), HERMES_DESKTOP_APP_NAME: 'Orbita Studio',
         HERMES_DESKTOP_ISOLATED_BACKEND: '1', HERMES_DESKTOP_IGNORE_EXISTING: '1', HERMES_DESKTOP_SKIP_PROTOCOL_REGISTRATION: '1',
@@ -136,6 +137,16 @@ async function verify() {
     const accountsButton = page.getByRole('button', { name: 'Contas e cotas do Antigravity' });
     await page.getByText('Orbita Studio', { exact: true }).first().waitFor();
     await page.locator('[aria-label="ORBITA STUDIO"]').waitFor();
+    const executableIcon = await app.evaluate(async ({ app }) => {
+      const icon = await app.getFileIcon(app.getPath('exe'), { size: 'normal' });
+      return { name: app.getPath('exe').split(/[\\/]/).pop(), present: !icon.isEmpty() };
+    });
+    assert.deepEqual(executableIcon, { name: 'Orbita Studio.exe', present: true });
+    const startMenu = await app.evaluate(({ shell }, shortcut) => shell.readShortcutLink(shortcut), path.join(root, 'programs', 'Orbita Studio.lnk'));
+    assert.equal(startMenu.appUserModelId, 'local.orbita.studio');
+    assert.equal(path.basename(startMenu.icon), 'orbita-icon.ico');
+    assert.equal(path.basename(startMenu.target), 'powershell.exe');
+    assert.ok(startMenu.args.includes('Abrir-OrbitaHermesNativo.ps1'));
     await page.getByRole('button', { name: 'Recursos do agente' }).waitFor();
     await page.locator('[data-slot="orbita-antigravity-status"]').first().waitFor();
     const usage = page.locator('[data-slot="orbita-system-usage"]');
@@ -413,6 +424,24 @@ async function verify() {
     assert.deepEqual(errors, []);
     const gatewayPid = path.join(profile, 'gateway.pid');
     assert.ok(await fs.stat(gatewayPid), 'a abertura do Orbita deve iniciar o gateway do perfil');
+    const minimizedState = await app.evaluate(async ({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows().find(item => item.getTitle() === 'Orbita Studio');
+      let sentToTray = false;
+      const original = window.setSkipTaskbar;
+      window.setSkipTaskbar = function (skip) {
+        if (skip) sentToTray = true;
+        return original.call(this, skip);
+      };
+      try {
+        window.minimize();
+        await new Promise(resolve => setTimeout(resolve, 150));
+        return { minimized: window.isMinimized(), sentToTray };
+      } finally {
+        window.setSkipTaskbar = original;
+        window.restore();
+      }
+    });
+    assert.deepEqual(minimizedState, { minimized: true, sentToTray: false });
     const trayState = await app.evaluate(({ BrowserWindow }) => {
       const window = BrowserWindow.getAllWindows().find(item => item.getTitle() === 'Orbita Studio');
       window.close();

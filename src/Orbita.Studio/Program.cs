@@ -70,11 +70,13 @@ api.MapGet("/state", (StudioFiles store, ICheckpointStore cp, IAgentEngine engin
 });
 app.MapPost(desktopMcpPath, (HttpContext http, WindowsDesktop desktop) => desktop.McpAsync(http));
 api.MapPost("/projects", (StudioFiles store, CreateProject request) => store.CreateProject(request.Name, request.Workspace));
+api.MapDelete("/projects/{id}", async (MissionRunner service, string id, CancellationToken ct) => new { deletedMissions = await service.DeleteProjectAsync(id, ct) });
 api.MapGet("/projects/{id}/context/{name}", (StudioFiles store, string id, string name) => new { text = store.ReadProjectFile(id, name) });
 api.MapPut("/projects/{id}/context/{name}", (StudioFiles store, string id, string name, EditContext body) =>
 { store.WriteProjectFile(id, name, body.Text ?? ""); return Results.NoContent(); });
 api.MapPost("/projects/{id}/missions", (MissionRunner service, string id, NewMission request, CancellationToken ct) => service.CreateAsync(id, request.Name, ct));
 api.MapGet("/missions/{id}", (ICheckpointStore store, string id) => store.Get(id));
+api.MapDelete("/missions/{id}", async (MissionRunner service, string id, CancellationToken ct) => { await service.DeleteMissionAsync(id, ct); return Results.NoContent(); });
 api.MapPost("/missions/{id}/open-app", (ICheckpointStore store, WindowsDesktop desktop, string id, OpenProjectApp input, CancellationToken ct)
     => desktop.OpenAsync(store.Get(id), input.Path, ct));
 api.MapPost("/missions/{id}/turns", (MissionRunner service, string id, TurnInput body) => Results.Accepted(value: service.Start(id, body)));
@@ -127,6 +129,8 @@ api.MapGet("/missions/{id}/events", async (string id, long? after, HttpContext c
     var heartbeat = DateTimeOffset.UtcNow;
     do
     {
+        try { _ = store.Get(id); }
+        catch (StudioException) { break; }
         foreach (var entry in store.EventsAfter(id, sequence))
         {
             await ctx.Response.WriteAsync($"id: {entry.Sequence}\ndata: {JsonSerializer.Serialize(entry, StudioFiles.Json)}\n\n", ct);

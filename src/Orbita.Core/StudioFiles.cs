@@ -122,6 +122,30 @@ public sealed partial class StudioFiles : ICheckpointStore
             SaveJson(Path.Combine(path, "checkpoints", $"{mission.Updated:yyyyMMddHHmmssfffffff}-{NewId()}.json"), mission);
     }
 
+    public void DeleteMission(string id)
+    {
+        id = CheckId(id);
+        lock (gate) timelines.Remove(id);
+        lock (disk) DeleteDirectoryIfExists(MissionPath(id));
+    }
+
+    public void DeleteProject(string id)
+    {
+        var project = Project(id);
+        lock (disk)
+        {
+            DeleteDirectoryIfExists(ProjectPath(project.Id));
+            var legacy = Path.Combine(DataRoot, "projetos", project.Id, "projeto.json");
+            if (File.Exists(legacy)) File.Delete(legacy);
+            var managedWorkspace = Path.GetFullPath(Path.Combine(Root, "workspaces", project.Id));
+            if (project.Managed && string.Equals(Path.GetFullPath(project.Workspace), managedWorkspace,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            {
+                DeleteDirectoryIfExists(managedWorkspace);
+            }
+        }
+    }
+
     public MissionEvent Append(string missionId, string kind, string text, JsonNode? data = null)
     {
         lock (gate)
@@ -198,5 +222,22 @@ public sealed partial class StudioFiles : ICheckpointStore
             lock (disk) File.Move(temporary, path, true);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
+    private static void DeleteDirectoryIfExists(string path)
+    {
+        if (!Directory.Exists(path)) return;
+        foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                var attributes = File.GetAttributes(file);
+                if ((attributes & FileAttributes.ReadOnly) != 0)
+                    File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        Directory.Delete(path, recursive: true);
     }
 }

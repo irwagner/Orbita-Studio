@@ -171,6 +171,46 @@ export function registerOrbitaPool(ipc: IpcMain, rendererUrl: () => string) {
       const { projectId, name } = (data ?? {}) as Record<string, unknown>
       return client.call('mission', { projectId, name })
     }
+    if (action === 'delete-mission') {
+      const { missionId } = (data ?? {}) as Record<string, unknown>
+      if (typeof missionId !== 'string' || !/^[a-z0-9]{6,40}$/.test(missionId))
+        throw new Error('Identificador de chat inválido.')
+      await client.call('delete-mission', { missionId })
+      const runtime = process.env.HERMES_DESKTOP_HERMES
+      const cwd = process.env.HERMES_DESKTOP_HERMES_ROOT
+      let sessionIds = [`orbita_${missionId}`]
+      if (runtime && cwd) {
+        try {
+          const { stdout } = await run(join(dirname(runtime), 'python.exe'), ['-m', 'tui_gateway.orbita_bridge', '--delete-mission', missionId],
+            { cwd, windowsHide: true, timeout: 20_000 })
+          const parsed = JSON.parse(stdout.trim().split('\n').at(-1) ?? '')
+          if (Array.isArray(parsed?.sessionIds)) sessionIds = parsed.sessionIds.filter((value: unknown): value is string => typeof value === 'string')
+        } catch { /* Backend deletion already succeeded. */ }
+      }
+      return { sessionIds }
+    }
+    if (action === 'delete-project') {
+      const { projectId } = (data ?? {}) as Record<string, unknown>
+      if (typeof projectId !== 'string' || !/^[a-z0-9]{6,40}$/.test(projectId))
+        throw new Error('Identificador de projeto inválido.')
+      const result = await client.call('delete-project', { projectId }) as { deletedMissions?: string[] } | null
+      const deletedMissions = Array.isArray(result?.deletedMissions)
+        ? result.deletedMissions.filter((value): value is string => typeof value === 'string' && /^[a-z0-9]{6,40}$/.test(value))
+        : []
+      const runtime = process.env.HERMES_DESKTOP_HERMES
+      const cwd = process.env.HERMES_DESKTOP_HERMES_ROOT
+      let sessionIds = deletedMissions.map(id => `orbita_${id}`)
+      if (runtime && cwd) {
+        try {
+          const { stdout } = await run(join(dirname(runtime), 'python.exe'),
+            ['-m', 'tui_gateway.orbita_bridge', '--delete-project', projectId, ...deletedMissions],
+            { cwd, windowsHide: true, timeout: 20_000 })
+          const parsed = JSON.parse(stdout.trim().split('\n').at(-1) ?? '')
+          if (Array.isArray(parsed?.sessionIds)) sessionIds = parsed.sessionIds.filter((value: unknown): value is string => typeof value === 'string')
+        } catch { /* Backend deletion already succeeded. */ }
+      }
+      return { deletedMissions, sessionIds }
+    }
     if (action === 'signal-activity') {
       const { sessionId, cursor } = (data ?? {}) as Record<string, unknown>
       if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/.test(sessionId)) return null

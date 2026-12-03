@@ -51,7 +51,9 @@ class OrbitaApi {
         return (await this.request('/pool/reserve', { method: 'PUT', body: { percent: payload.percent } })).json();
       }
       case 'project': return this.post('/projects', { name: payload.name, workspace: payload.workspace });
+      case 'delete-project': return this.delete(`/projects/${id(payload.projectId)}`);
       case 'mission': return this.post(`/projects/${id(payload.projectId)}/missions`, { name: payload.name });
+      case 'delete-mission': return this.delete(mission());
       case 'signal-activity': {
         const query = new URLSearchParams({ cursor: typeof payload.cursor === 'string' ? payload.cursor : '' });
         return (await this.request(`${mission()}/signal-activity?${query}`)).json();
@@ -80,6 +82,11 @@ class OrbitaApi {
 
   async post(path, body) {
     const reply = await this.request(path, { method: 'POST', body });
+    return reply.status === 204 ? null : reply.json();
+  }
+
+  async delete(path) {
+    const reply = await this.request(path, { method: 'DELETE' });
     return reply.status === 204 ? null : reply.json();
   }
 

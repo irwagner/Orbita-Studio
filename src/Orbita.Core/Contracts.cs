@@ -4,7 +4,7 @@ namespace Orbita.Core;
 
 public static class OrbitaRelease
 {
-    public const string Version = "0.3.17";
+    public const string Version = "0.3.18";
 }
 
 public sealed class StudioException(string message) : Exception(message);
@@ -25,6 +25,7 @@ public interface ICheckpointStore
     Mission Get(string id);
     IReadOnlyList<Mission> History(string id);
     void Save(Mission mission, bool checkpoint = false);
+    void DeleteMission(string id);
     MissionEvent Append(string missionId, string kind, string text, JsonNode? data = null);
     IReadOnlyList<MissionEvent> EventsAfter(string missionId, long sequence);
 }
@@ -33,6 +34,7 @@ public interface IGitSnapshotService
 {
     bool Available { get; }
     Task<Mission> CreateWorktreeAsync(StudioProject project, string id, string workspace, string name, CancellationToken ct);
+    Task RemoveWorktreeAsync(StudioProject? project, Mission mission, CancellationToken ct);
     Task<string> CaptureAsync(Mission mission, string message, CancellationToken ct);
     Task<GitChanges> DiffAsync(Mission mission, CancellationToken ct);
     Task<string> RestoreAsync(Mission mission, CancellationToken ct);

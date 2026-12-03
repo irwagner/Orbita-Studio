@@ -45,8 +45,8 @@ export function installOrbitaPortuguese() {
       newSessionInProject: (project: string) => `Nova sessão em ${project}`, toggleBrowser: 'Alternar navegador' },
     shell: { statusbar: { terminal: 'Terminal', browser: 'Navegador', files: 'Arquivos', review: 'Revisão', cron: 'Tarefas agendadas', settings: 'Configurações' } },
     settings: { appearance: {
-      minimizeToTrayTitle: 'Manter o Orbita na bandeja',
-      minimizeToTrayDesc: 'Ao minimizar ou fechar a janela, o Orbita continua rodando na bandeja do Windows.',
+      minimizeToTrayTitle: 'Enviar para a bandeja ao fechar',
+      minimizeToTrayDesc: 'Fechar a janela mantém o Orbita rodando na bandeja. Minimizar mantém a janela na barra de tarefas.',
       minimizeToTrayUnavailable: 'A bandeja do sistema está indisponível.'
     } },
     language: { label: 'Idioma' }

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 from time import monotonic
+from uuid import uuid4
 
 import httpx
 from hermes_constants import get_hermes_home
@@ -160,15 +161,23 @@ def desktop_bindings(db):
             if SESSION_ID.fullmatch(entry.stem) and db.get_session(entry.stem) is not None}
 
 
-def ensure_desktop_session(db, client, mission):
+def ensure_desktop_session(db, client, mission, *, reopen_retired=False):
+    from persistence.core.errors import RetiredSessionError
+
     mission_id = mission["id"]
     session_id = "orbita_" + mission_id
     if db.get_session(session_id) is not None:
         return session_id
-    messages = as_transcript(client.events(mission_id))
-    db.create_session(session_id, "desktop", model=MODEL, cwd=mission["workspace"])
+    try:
+        db.create_session(session_id, "desktop", model=MODEL, cwd=mission["workspace"])
+    except RetiredSessionError:
+        if not reopen_retired:
+            return None
+        session_id = f"orbita_{mission_id}_{uuid4().hex[:8]}"
+        db.create_session(session_id, "desktop", model=MODEL, cwd=mission["workspace"])
+        save_binding(binding_directory() / (session_id + ".txt"), mission_id)
     db.set_session_title(session_id, mission["name"])
-    for row in messages:
+    for row in as_transcript(client.events(mission_id)):
         db.append_message(session_id, row["role"], row["content"],
                           timestamp=datetime.fromisoformat(row["at"]).timestamp(),
                           message_uid=f"{session_id}_{row['sequence']}")
@@ -188,7 +197,61 @@ def open_desktop_mission(mission_id):
         register_projects({"projects": [project for project in state["projects"] if project["id"] == mission["projectId"]],
                            "missions": [mission]})
         with SessionDB() as db:
-            return desktop_bindings(db).get(mission_id) or ensure_desktop_session(db, client, mission)
+            return desktop_bindings(db).get(mission_id) or ensure_desktop_session(db, client, mission, reopen_retired=True)
+
+
+def _delete_mission_sessions(db, mission_id):
+    removed = []
+    seen = set()
+    candidates = ["orbita_" + mission_id]
+    directory = binding_directory()
+    if directory.is_dir():
+        for entry in directory.glob("*.txt"):
+            if not SESSION_ID.fullmatch(entry.stem):
+                continue
+            try:
+                bound = entry.read_text(encoding="ascii").strip()
+            except OSError:
+                continue
+            if bound == mission_id:
+                candidates.append(entry.stem)
+                with suppress(OSError):
+                    entry.unlink()
+    for sid in candidates:
+        if sid in seen:
+            continue
+        seen.add(sid)
+        if db.get_session(sid) is not None:
+            db.delete_session(sid)
+        removed.append(sid)
+    return removed
+
+
+def delete_desktop_mission(mission_id):
+    from hermes_state import SessionDB
+
+    if not MISSION_ID.fullmatch(mission_id):
+        raise ValueError("Identificador de missão inválido.")
+    with SessionDB() as db:
+        return _delete_mission_sessions(db, mission_id)
+
+
+def delete_desktop_project(project_id, mission_ids=()):
+    from hermes_cli import projects_db
+    from hermes_state import SessionDB
+
+    if not MISSION_ID.fullmatch(project_id):
+        raise ValueError("Identificador de projeto inválido.")
+    valid_missions = [mid for mid in mission_ids if MISSION_ID.fullmatch(mid)]
+    removed = []
+    with SessionDB() as db:
+        for mid in valid_missions:
+            removed.extend(_delete_mission_sessions(db, mid))
+    with projects_db.connect_closing() as db:
+        existing = projects_db.get_project(db, "orbita-" + project_id)
+        if existing is not None:
+            projects_db.delete_project(db, existing.id)
+    return removed
 
 
 def normalize_path(path):
@@ -244,16 +307,42 @@ def execute_turn(port, session_id, agent, prompt, images, emit, cwd, *, resume=F
     result = ""
     terminal = None
     last_status = ""
+    cursor = 0
+    activity = getattr(agent, "_touch_activity", None)
+
+    def consume(entry):
+        nonlocal cursor, last_status, result
+        if entry["sequence"] <= cursor:
+            return
+        cursor = entry["sequence"]
+        kind = entry["kind"]
+        if activity is not None:
+            activity({"ferramenta": "Antigravity executando uma ferramenta do projeto.",
+                      "plano": "Antigravity atualizou o plano da missão.",
+                      "mensagem": "Antigravity enviando a resposta."}.get(kind, "Orbita atualizou o andamento da missão."))
+        if kind == "mensagem":
+            result += entry["text"]
+            emit(entry["text"])
+        elif kind == "estado":
+            last_status = entry["text"]
+
     with OrbitaClient(port) as client:
         mission = resolve_mission(client, session_id, cwd, text)
         mission_id = mission["id"]
         if not MISSION_ID.fullmatch(mission_id):
             raise RuntimeError("Identificador de missão inválido.")
         route = f"/missions/{mission_id}"
-        if mission["state"] in ACTIVE:
-            raise RuntimeError("Esta missão já está em execução no Orbita.")
-        cursor = max((entry["sequence"] for entry in client.events(mission_id)), default=0)
-        if resume:
+        last_request = None
+        for entry in client.events(mission_id):
+            cursor = max(cursor, entry["sequence"])
+            if entry["kind"] == "usuario":
+                last_request = entry
+        already_running = mission["state"] in ACTIVE
+        if already_running:
+            if resume or images or last_request is None or last_request["text"] != text or (last_request.get("data") or {}).get("attachments"):
+                raise RuntimeError("Esta missão já está em execução no Orbita.")
+            cursor = last_request["sequence"]
+        elif resume:
             client.call("POST", route + "/resume", json={"fullAccess": full_access})
         else:
             payload = {"text": text, "execute": explicit_execute or (full_access and not conversation), "fullAccess": full_access,
@@ -264,16 +353,13 @@ def execute_turn(port, session_id, agent, prompt, images, emit, cwd, *, resume=F
                     client.call("POST", route + "/turns/attachments", data={"turn": json.dumps(payload)}, files=attached)
             else:
                 client.call("POST", route + "/turns", json=payload)
+        if activity is not None:
+            activity("Orbita retomou o acompanhamento da missão." if already_running else "Orbita iniciou a missão no Antigravity.")
 
         cancelled = False
         while terminal is None:
             for entry in client.events(mission_id, cursor):
-                cursor = max(cursor, entry["sequence"])
-                if entry["kind"] == "mensagem":
-                    result += entry["text"]
-                    emit(entry["text"])
-                elif entry["kind"] == "estado":
-                    last_status = entry["text"]
+                consume(entry)
             if (agent._interrupt_requested and agent._tool_interrupt_reason in USER_INTERRUPT_REASONS
                     and not cancelled):
                 if client.call("GET", route)["state"] in ACTIVE:
@@ -285,11 +371,7 @@ def execute_turn(port, session_id, agent, prompt, images, emit, cwd, *, resume=F
                 terminal = settled["state"]
                 # A state write can precede its last SSE batch.
                 for entry in client.events(mission_id, cursor):
-                    if entry["kind"] == "mensagem":
-                        result += entry["text"]
-                        emit(entry["text"])
-                    elif entry["kind"] == "estado":
-                        last_status = entry["text"]
+                    consume(entry)
 
     if not result and last_status:
         result = last_status
@@ -335,6 +417,10 @@ if __name__ == "__main__":
 
     if len(sys.argv) == 3 and sys.argv[1] == "--open-mission":
         print(json.dumps({"sessionId": open_desktop_mission(sys.argv[2])}))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--delete-mission":
+        print(json.dumps({"sessionIds": delete_desktop_mission(sys.argv[2])}))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "--delete-project":
+        print(json.dumps({"sessionIds": delete_desktop_project(sys.argv[2], sys.argv[3:])}))
     else:
         result = import_missions()
         print(json.dumps({name: len(entries) for name, entries in result.items()}))
