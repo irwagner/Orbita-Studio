@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -15,6 +16,7 @@ public sealed partial class StudioFiles : ICheckpointStore
     private readonly Dictionary<string, List<MissionEvent>> timelines = new();
     public string DataRoot { get; }
     public string Root { get; }
+    public string GithubLogPath => Path.Combine(Root, "github-sync.log");
 
     public StudioFiles(string root)
     {
@@ -27,7 +29,7 @@ public sealed partial class StudioFiles : ICheckpointStore
     public static string ResolveRoot() => Environment.GetEnvironmentVariable("CENTRAL_DATA") is { Length: > 0 } root
         ? root : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CentralProducao", "dados");
 
-    public StudioProject CreateProject(string name, string? path)
+    public async Task<StudioProject> CreateProjectAsync(string name, string? path, CancellationToken ct = default)
     {
         name = Required(name, 100, "Informe o nome do projeto.");
         var id = NewId();
@@ -38,7 +40,56 @@ public sealed partial class StudioFiles : ICheckpointStore
         var project = new StudioProject(id, name, workspace, managed);
         SaveJson(Path.Combine(ProjectPath(id), "projeto.json"), project);
         EnsureContext(id);
+        // Auto-publish: todo projeto novo sobe para o GitHub como repo privado.
+        // Nunca trava a criação: sem gh/token, o projeto fica local e marcado
+        // como pendente (GithubPendingSync), para retentar em /github-sync.
+        try
+        {
+            var publisher = new GithubPublisher(GithubLogPath);
+            var outcome = await publisher.PublishAsync(project, ct);
+            if (outcome.Project != project)
+            {
+                project = outcome.Project;
+                SaveProjectIfExists(id, project);
+            }
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException
+            or Win32Exception or UnauthorizedAccessException)
+        {
+            var safeError = GithubPublisher.Sanitize(error.Message);
+            new GithubPublisher(GithubLogPath).Log(
+                $"CreateProject {id}: auto-publish falhou sem travar a criação: {safeError}");
+        }
         return project;
+    }
+
+    /// <summary>Retenta a publicação no GitHub de um projeto pendente.</summary>
+    public async Task<StudioProject> GithubSyncAsync(string id, CancellationToken ct)
+    {
+        var project = Project(id);
+        var publisher = new GithubPublisher(GithubLogPath);
+        var outcome = await publisher.RetryAsync(project, ct);
+        if (!SaveProjectIfExists(id, outcome.Project))
+            throw new StudioException("Projeto não encontrado.");
+        return outcome.Project;
+    }
+
+    internal bool SaveProjectIfExists(string id, StudioProject project)
+    {
+        var path = Path.Combine(ProjectPath(id), "projeto.json");
+        var text = JsonSerializer.Serialize(project, Json);
+        lock (disk)
+        {
+            if (!File.Exists(path)) return false;
+            var temporary = path + "." + NewId() + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, text, Utf8);
+                File.Move(temporary, path, true);
+                return true;
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
     }
 
     public void EnsureContext(string id)

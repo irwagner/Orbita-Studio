@@ -7,6 +7,12 @@
 .env
 .env.*
 !.env.example
+.token
+.tokens
+*.token
+.secrets
+*.pem
+*.key
 __pycache__/
 *.user
 *.sqlite*
